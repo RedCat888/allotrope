@@ -175,40 +175,23 @@ public final class CubeCache {
         } else {
             long s = e.address, d = dst;
             for (int b = e.boxes; b > 0; b--, s += STRIDE, d += STRIDE) {
-                // Shift P0..P7 (8 vec3s = 96 bytes), unrolled for sequential store throughput
+                // Only P0 (12 bytes) depends on translation; EX, EY, EZ and tail (100 bytes) are translation-invariant!
                 MemoryUtil.memPutFloat(d, MemoryUtil.memGetFloat(s) + dx);
                 MemoryUtil.memPutFloat(d + 4, MemoryUtil.memGetFloat(s + 4) + dy);
                 MemoryUtil.memPutFloat(d + 8, MemoryUtil.memGetFloat(s + 8) + dz);
-                MemoryUtil.memPutFloat(d + 12, MemoryUtil.memGetFloat(s + 12) + dx);
-                MemoryUtil.memPutFloat(d + 16, MemoryUtil.memGetFloat(s + 16) + dy);
-                MemoryUtil.memPutFloat(d + 20, MemoryUtil.memGetFloat(s + 20) + dz);
-                MemoryUtil.memPutFloat(d + 24, MemoryUtil.memGetFloat(s + 24) + dx);
-                MemoryUtil.memPutFloat(d + 28, MemoryUtil.memGetFloat(s + 28) + dy);
-                MemoryUtil.memPutFloat(d + 32, MemoryUtil.memGetFloat(s + 32) + dz);
-                MemoryUtil.memPutFloat(d + 36, MemoryUtil.memGetFloat(s + 36) + dx);
-                MemoryUtil.memPutFloat(d + 40, MemoryUtil.memGetFloat(s + 40) + dy);
-                MemoryUtil.memPutFloat(d + 44, MemoryUtil.memGetFloat(s + 44) + dz);
-                MemoryUtil.memPutFloat(d + 48, MemoryUtil.memGetFloat(s + 48) + dx);
-                MemoryUtil.memPutFloat(d + 52, MemoryUtil.memGetFloat(s + 52) + dy);
-                MemoryUtil.memPutFloat(d + 56, MemoryUtil.memGetFloat(s + 56) + dz);
-                MemoryUtil.memPutFloat(d + 60, MemoryUtil.memGetFloat(s + 60) + dx);
-                MemoryUtil.memPutFloat(d + 64, MemoryUtil.memGetFloat(s + 64) + dy);
-                MemoryUtil.memPutFloat(d + 68, MemoryUtil.memGetFloat(s + 68) + dz);
-                MemoryUtil.memPutFloat(d + 72, MemoryUtil.memGetFloat(s + 72) + dx);
-                MemoryUtil.memPutFloat(d + 76, MemoryUtil.memGetFloat(s + 76) + dy);
-                MemoryUtil.memPutFloat(d + 80, MemoryUtil.memGetFloat(s + 80) + dz);
-                MemoryUtil.memPutFloat(d + 84, MemoryUtil.memGetFloat(s + 84) + dx);
-                MemoryUtil.memPutFloat(d + 88, MemoryUtil.memGetFloat(s + 88) + dy);
-                MemoryUtil.memPutFloat(d + 92, MemoryUtil.memGetFloat(s + 92) + dz);
-                // Copy remaining 64 bytes (U, UV, VFlip, NX, NY, NZ, Color, Lights) verbatim
+                MemoryUtil.memPutInt(d + 12, MemoryUtil.memGetInt(s + 12));
+                MemoryUtil.memPutLong(d + 16, MemoryUtil.memGetLong(s + 16));
+                MemoryUtil.memPutLong(d + 24, MemoryUtil.memGetLong(s + 24));
+                MemoryUtil.memPutLong(d + 32, MemoryUtil.memGetLong(s + 32));
+                MemoryUtil.memPutLong(d + 40, MemoryUtil.memGetLong(s + 40));
+                MemoryUtil.memPutLong(d + 48, MemoryUtil.memGetLong(s + 48));
+                MemoryUtil.memPutLong(d + 56, MemoryUtil.memGetLong(s + 56));
+                MemoryUtil.memPutLong(d + 64, MemoryUtil.memGetLong(s + 64));
+                MemoryUtil.memPutLong(d + 72, MemoryUtil.memGetLong(s + 72));
+                MemoryUtil.memPutLong(d + 80, MemoryUtil.memGetLong(s + 80));
+                MemoryUtil.memPutLong(d + 88, MemoryUtil.memGetLong(s + 88));
                 MemoryUtil.memPutLong(d + 96, MemoryUtil.memGetLong(s + 96));
                 MemoryUtil.memPutLong(d + 104, MemoryUtil.memGetLong(s + 104));
-                MemoryUtil.memPutLong(d + 112, MemoryUtil.memGetLong(s + 112));
-                MemoryUtil.memPutLong(d + 120, MemoryUtil.memGetLong(s + 120));
-                MemoryUtil.memPutLong(d + 128, MemoryUtil.memGetLong(s + 128));
-                MemoryUtil.memPutLong(d + 136, MemoryUtil.memGetLong(s + 136));
-                MemoryUtil.memPutLong(d + 144, MemoryUtil.memGetLong(s + 144));
-                MemoryUtil.memPutLong(d + 152, MemoryUtil.memGetLong(s + 152));
             }
         }
         builder.allotrope$setVertices(builder.allotrope$vertices() + e.boxes);
@@ -321,18 +304,35 @@ public final class CubeCache {
         k[n++] = Float.floatToRawIntBits(nm.m21());
         k[n++] = Float.floatToRawIntBits(nm.m22());
         for (ModelPart p : parts) {
-            int flags = (p.visible ? 1 : 0) | (p.skipDraw ? 2 : 0);
+            if (!p.visible) {
+                k[n++] = 0;
+                continue;
+            }
+            float x = p.x, y = p.y, z = p.z;
+            float xr = p.xRot, yr = p.yRot, zr = p.zRot;
+            float xs = p.xScale, ys = p.yScale, zs = p.zScale;
+            int flags = 1 | (p.skipDraw ? 2 : 0);
+            boolean hasPos = x != 0.0F || y != 0.0F || z != 0.0F;
+            boolean hasRot = xr != 0.0F || yr != 0.0F || zr != 0.0F;
+            boolean hasScale = xs != 1.0F || ys != 1.0F || zs != 1.0F;
+            if (hasPos) flags |= 4;
+            if (hasRot) flags |= 8;
+            if (hasScale) flags |= 16;
             k[n++] = flags;
-            if (p.visible) {
-                k[n++] = Float.floatToRawIntBits(p.x);
-                k[n++] = Float.floatToRawIntBits(p.y);
-                k[n++] = Float.floatToRawIntBits(p.z);
-                k[n++] = Float.floatToRawIntBits(p.xRot);
-                k[n++] = Float.floatToRawIntBits(p.yRot);
-                k[n++] = Float.floatToRawIntBits(p.zRot);
-                k[n++] = Float.floatToRawIntBits(p.xScale);
-                k[n++] = Float.floatToRawIntBits(p.yScale);
-                k[n++] = Float.floatToRawIntBits(p.zScale);
+            if (hasPos) {
+                k[n++] = Float.floatToRawIntBits(x);
+                k[n++] = Float.floatToRawIntBits(y);
+                k[n++] = Float.floatToRawIntBits(z);
+            }
+            if (hasRot) {
+                k[n++] = Float.floatToRawIntBits(xr);
+                k[n++] = Float.floatToRawIntBits(yr);
+                k[n++] = Float.floatToRawIntBits(zr);
+            }
+            if (hasScale) {
+                k[n++] = Float.floatToRawIntBits(xs);
+                k[n++] = Float.floatToRawIntBits(ys);
+                k[n++] = Float.floatToRawIntBits(zs);
             }
         }
         keyLen = n;

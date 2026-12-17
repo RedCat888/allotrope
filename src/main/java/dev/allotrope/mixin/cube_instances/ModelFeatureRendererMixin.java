@@ -5,6 +5,7 @@ import dev.allotrope.Allotrope;
 import dev.allotrope.render.instances.CubeBatch;
 import dev.allotrope.render.instances.CubeModel;
 import dev.allotrope.render.instances.CubePipeline;
+import dev.allotrope.render.instances.ParallelCubeBatch;
 import dev.allotrope.render.instances.RejectStats;
 import java.util.List;
 import net.minecraft.client.renderer.entity.state.LivingEntityRenderState;
@@ -23,8 +24,23 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 @Mixin(ModelFeatureRenderer.class)
 public abstract class ModelFeatureRendererMixin extends RenderTypeFeatureRenderer<ModelFeatureRenderer.Submit<?>> {
     @Shadow @Final private PoseStack poseStack;
+    @Shadow private <S> void prepareModel(ModelFeatureRenderer.Submit<S> submit) {
+        throw new AssertionError();
+    }
     @Unique private CubeBatch allotrope$batch;
     @Unique private int allotrope$groups;
+
+    @Inject(method = "buildGroup", at = @At("HEAD"), cancellable = true)
+    private void allotrope$parallelBuildGroup(FeatureFrameContext context, List<ModelFeatureRenderer.Submit<?>> submits, CallbackInfo ci) {
+        if (ParallelCubeBatch.prepareGroup(currentGroup, submits, this::prepareModel)) {
+            allotrope$batch = null;
+            if (CubeModel.STATS && ++allotrope$groups % 500 == 0) {
+                Allotrope.LOG.info("[cube_instances] models={} boxes={} draws={}", CubeModel.models, CubeModel.boxes, CubeModel.draws);
+                Allotrope.LOG.info("[cube_instances] rejects {}", RejectStats.summary());
+            }
+            ci.cancel();
+        }
+    }
 
     @Inject(method = "prepareModel", at = @At("HEAD"), cancellable = true)
     private <S> void allotrope$instance(ModelFeatureRenderer.Submit<S> submit, CallbackInfo ci) {

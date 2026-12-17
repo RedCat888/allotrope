@@ -3,6 +3,7 @@ package dev.allotrope.mixin.model_cache;
 import dev.allotrope.render.ItemQuadCache;
 import dev.allotrope.render.ModelCache;
 import dev.allotrope.render.instances.CubeCache;
+import dev.allotrope.render.instances.ParallelCubeBatch;
 import net.minecraft.client.renderer.LevelRenderer;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
@@ -17,5 +18,6 @@ public abstract class LevelRendererFrameMixin {
         ModelCache.endFrame();
         ItemQuadCache.endFrame();
         CubeCache.endFrame();
+        ParallelCubeBatch.endFrame();
     }
 }

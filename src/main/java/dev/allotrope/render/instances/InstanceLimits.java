@@ -2,7 +2,7 @@ package dev.allotrope.render.instances;
 
 /** CPU-only checks for the exact ranges the instance stream and the six indexed quads may fetch. */
 final class InstanceLimits {
-    static final int STRIDE = 160;
+    static final int STRIDE = 112;
     static final int MAX_BOXES = 4096;
     static final int INDICES = 36;
 

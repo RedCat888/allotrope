@@ -6,20 +6,20 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import org.joml.Matrix4f;
-import org.joml.Vector3f;
 import org.junit.jupiter.api.Test;
 import org.lwjgl.system.MemoryUtil;
 
 class CubeInstancesTest {
     @Test
-    void boxWriteMatchesReferenceOnSodiumAndVanillaPaths() {
-        Box box = new Box(-0.25f, 0.125f, -0.5f, 0.75f, 1.375f, 0.25f,
+    void boxWriteMatchesSodiumEdgeTraversalExactly() {
+        float x0 = -0.25f, y0 = 0.125f, z0 = -0.5f;
+        float x1 = 0.75f, y1 = 1.375f, z1 = 0.25f;
+        Box box = new Box(x0, y0, z0, x1, y1, z1,
                 0.0625f, 0.125f, 0.25f, 0.375f, 0.5f, 0.625f, 0.1f, 0.2f, 0.4f, true);
         Matrix4f m = new Matrix4f()
                 .translate(1.25f, -2.5f, 3.75f)
                 .rotateZYX(0.35f, -0.7f, 0.2f)
                 .scale(1.1f, 0.9f, 1.05f);
-        Vector3f scratch = new Vector3f();
         int nx = 0x007F0001;
         int ny = 0x00007F02;
         int nz = 0x0001027F;
@@ -28,43 +28,45 @@ class CubeInstancesTest {
 
         long buf = MemoryUtil.nmemAlloc(InstanceLimits.STRIDE);
         try {
-            // Verify Sodium edge-traversal rounding and sequential tail layout
-            box.write(buf, m, scratch, true, nx, ny, nz, color, lights);
-            float[] expectedSodium = referenceSodiumCorners(-0.25f, 0.125f, -0.5f, 0.75f, 1.375f, 0.25f, m);
-            for (int i = 0; i < 24; i++) {
-                assertEquals(Float.floatToRawIntBits(expectedSodium[i]),
-                        Float.floatToRawIntBits(MemoryUtil.memGetFloat(buf + i * 4L)),
-                        "Sodium corner float mismatch at index " + i);
-            }
-            assertTail(buf, nx, ny, nz, color, lights);
+            box.write(buf, m, nx, ny, nz, color, lights);
 
-            // Verify Vanilla transformPosition path
-            box.write(buf, m, scratch, false, nx, ny, nz, color, lights);
-            for (int n = 0; n < 8; n++) {
-                m.transformPosition((n & 1) == 0 ? -0.25f : 0.75f,
-                        (n & 2) == 0 ? 0.125f : 1.375f,
-                        (n & 4) == 0 ? -0.5f : 0.25f, scratch);
-                long q = buf + n * 12L;
-                assertEquals(Float.floatToRawIntBits(scratch.x), Float.floatToRawIntBits(MemoryUtil.memGetFloat(q)));
-                assertEquals(Float.floatToRawIntBits(scratch.y), Float.floatToRawIntBits(MemoryUtil.memGetFloat(q + 4)));
-                assertEquals(Float.floatToRawIntBits(scratch.z), Float.floatToRawIntBits(MemoryUtil.memGetFloat(q + 8)));
+            // Reconstruct all 8 corners using the exact GLSL decode order: ((P0 + EX) + EY) + EZ
+            float px = MemoryUtil.memGetFloat(buf);
+            float py = MemoryUtil.memGetFloat(buf + 4);
+            float pz = MemoryUtil.memGetFloat(buf + 8);
+            float exx = MemoryUtil.memGetFloat(buf + 12);
+            float exy = MemoryUtil.memGetFloat(buf + 16);
+            float exz = MemoryUtil.memGetFloat(buf + 20);
+            float eyx = MemoryUtil.memGetFloat(buf + 24);
+            float eyy = MemoryUtil.memGetFloat(buf + 28);
+            float eyz = MemoryUtil.memGetFloat(buf + 32);
+            float ezx = MemoryUtil.memGetFloat(buf + 36);
+            float ezy = MemoryUtil.memGetFloat(buf + 40);
+            float ezz = MemoryUtil.memGetFloat(buf + 44);
+
+            float[] expected = referenceSodiumCorners(x0, y0, z0, x1, y1, z1, m);
+            for (int c = 0; c < 8; c++) {
+                float cx = px, cy = py, cz = pz;
+                if ((c & 1) != 0) { cx += exx; cy += exy; cz += exz; }
+                if ((c & 2) != 0) { cx += eyx; cy += eyy; cz += eyz; }
+                if ((c & 4) != 0) { cx += ezx; cy += ezy; cz += ezz; }
+                assertEquals(Float.floatToRawIntBits(expected[c * 3]), Float.floatToRawIntBits(cx), "x corner " + c);
+                assertEquals(Float.floatToRawIntBits(expected[c * 3 + 1]), Float.floatToRawIntBits(cy), "y corner " + c);
+                assertEquals(Float.floatToRawIntBits(expected[c * 3 + 2]), Float.floatToRawIntBits(cz), "z corner " + c);
             }
-            assertTail(buf, nx, ny, nz, color, lights);
+
+            float[] uvs = {0.0625f, 0.125f, 0.25f, 0.375f, 0.5f, 0.625f, 0.1f, 0.2f, 0.4f, 1.0f};
+            for (int i = 0; i < uvs.length; i++) {
+                assertEquals(uvs[i], MemoryUtil.memGetFloat(buf + 48 + i * 4L));
+            }
+            assertEquals(nx, MemoryUtil.memGetInt(buf + 88));
+            assertEquals(ny, MemoryUtil.memGetInt(buf + 92));
+            assertEquals(nz, MemoryUtil.memGetInt(buf + 96));
+            assertEquals(color, MemoryUtil.memGetInt(buf + 100));
+            assertEquals(lights, MemoryUtil.memGetLong(buf + 104));
         } finally {
             MemoryUtil.nmemFree(buf);
         }
-    }
-
-    private static void assertTail(long buf, int nx, int ny, int nz, int color, long lights) {
-        float[] uvs = {0.0625f, 0.125f, 0.25f, 0.375f, 0.5f, 0.625f, 0.1f, 0.2f, 0.4f, 1.0f};
-        for (int i = 0; i < uvs.length; i++) {
-            assertEquals(uvs[i], MemoryUtil.memGetFloat(buf + 96 + i * 4L));
-        }
-        assertEquals(nx, MemoryUtil.memGetInt(buf + 136));
-        assertEquals(ny, MemoryUtil.memGetInt(buf + 140));
-        assertEquals(nz, MemoryUtil.memGetInt(buf + 144));
-        assertEquals(color, MemoryUtil.memGetInt(buf + 148));
-        assertEquals(lights, MemoryUtil.memGetLong(buf + 152));
     }
 
     private static float[] referenceSodiumCorners(float x0, float y0, float z0, float x1, float y1, float z1, Matrix4f m) {
@@ -92,16 +94,17 @@ class CubeInstancesTest {
 
     @Test
     void instanceLimitsRejectsOutOfBoundsDraws() {
-        assertTrue(InstanceLimits.fits(0, 10, 10, 1600, 2, 72));
-        assertTrue(InstanceLimits.fits(5, 10, 10, 2400, 4, 144));
-        assertFalse(InstanceLimits.fits(-1, 10, 10, 2400, 2, 72));
-        assertFalse(InstanceLimits.fits(0, 9, 10, 2400, 2, 72));
-        assertFalse(InstanceLimits.fits(0, 0, 0, 2400, 2, 72));
+        assertEquals(112, InstanceLimits.STRIDE);
+        assertTrue(InstanceLimits.fits(0, 10, 10, 1120, 2, 72));
+        assertTrue(InstanceLimits.fits(5, 10, 10, 1680, 4, 144));
+        assertFalse(InstanceLimits.fits(-1, 10, 10, 1680, 2, 72));
+        assertFalse(InstanceLimits.fits(0, 9, 10, 1680, 2, 72));
+        assertFalse(InstanceLimits.fits(0, 0, 0, 1680, 2, 72));
         assertFalse(InstanceLimits.fits(0, InstanceLimits.MAX_BOXES + 1, InstanceLimits.MAX_BOXES + 1,
                 (long) (InstanceLimits.MAX_BOXES + 1) * InstanceLimits.STRIDE, 2, 72));
-        assertFalse(InstanceLimits.fits(1, 10, 10, 1600, 2, 72));
-        assertFalse(InstanceLimits.fits(0, 10, 10, 1600, 2, 70));
-        assertFalse(InstanceLimits.fits(0, 10, 10, 1600, 3, 144));
+        assertFalse(InstanceLimits.fits(1, 10, 10, 1120, 2, 72));
+        assertFalse(InstanceLimits.fits(0, 10, 10, 1120, 2, 70));
+        assertFalse(InstanceLimits.fits(0, 10, 10, 1120, 3, 144));
     }
 
     @Test

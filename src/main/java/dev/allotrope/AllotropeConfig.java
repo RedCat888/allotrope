@@ -34,7 +34,8 @@ public final class AllotropeConfig {
         DEFAULTS.put("static_be", true);       // GPU-resident static block-entity geometry
         DEFAULTS.put("model_cache", true);     // replay vertex output of entity models whose inputs didn't change
         DEFAULTS.put("cube_instances", true);  // GPU cuboid instancing + instance-byte cache for living-entity models
-        DEFAULTS.put("entity_extract", true);  // fast renderer map, cached SCALE attribute, zero-alloc frustum AABB
+        DEFAULTS.put("entity_extract", true);  // fast renderer map, cached SCALE & flags, intra-tick entity light, zero-alloc frustum
+        DEFAULTS.put("hud_cache", true);       // intra-tick 2D HUD extract & GPU mesh cache
         DEFAULTS.put("render_fast", true);     // zero-stream render pass setup and deduplicated animated sprite marking
         DEFAULTS.put("present", false);        // opt-in: presentation and swapchain controls when VSync is off
         // System / startup

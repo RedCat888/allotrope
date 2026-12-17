@@ -50,6 +50,7 @@ public final class ItemQuadCache {
         int capacity;
         int vertices;
         int bytes;
+        int stride;
         float tx, ty, tz;
         long lastUsed;
     }
@@ -117,7 +118,12 @@ public final class ItemQuadCache {
     public static boolean tryReplay(ItemFeatureRenderer.Submit submit, RenderType type, VertexConsumer vc) {
         if (!(vc instanceof BufferBuilder bb)) return false;
         BufferBuilderAccess ba = (BufferBuilderAccess) bb;
-        if (ba.allotrope$format() != DefaultVertexFormat.ENTITY || ba.allotrope$elementsToFill() != 0 || !ba.allotrope$building()) {
+        int stride = ba.allotrope$vertexSize();
+        if (stride < 12 || (stride & 3) != 0 || ba.allotrope$elementsToFill() != 0 || !ba.allotrope$building()) {
+            return false;
+        }
+        var fmt = ba.allotrope$format();
+        if (fmt != DefaultVertexFormat.ENTITY && fmt != DefaultVertexFormat.BLOCK) {
             return false;
         }
         List<BakedQuad> quads = submit.quads();
@@ -126,7 +132,7 @@ public final class ItemQuadCache {
         hash = hash * 31 + System.identityHashCode(type);
         lastHash = hash;
         Entry hit = find(quads, type, hash, key, keyLen);
-        if (hit != null) {
+        if (hit != null && hit.stride == stride) {
             hit.lastUsed = frame;
             replay(ba, hit, tx, ty, tz);
             return true;
@@ -148,7 +154,9 @@ public final class ItemQuadCache {
     ) {
         if (!(vc instanceof BufferBuilder bb)) return;
         BufferBuilderAccess ba = (BufferBuilderAccess) bb;
-        if (ba.allotrope$format() != DefaultVertexFormat.ENTITY) return;
+        var fmt = ba.allotrope$format();
+        if (fmt != DefaultVertexFormat.ENTITY && fmt != DefaultVertexFormat.BLOCK) return;
+        int stride = ba.allotrope$vertexSize();
         int count = ba.allotrope$vertices() - startVertices;
         if (count <= 0) return;
 
@@ -161,30 +169,30 @@ public final class ItemQuadCache {
 
         ByteBufferBuilderAccess buf = (ByteBufferBuilderAccess) ba.allotrope$buffer();
         long bytes = buf.allotrope$writeOffset() - startOffset;
-        if (bytes <= 0 || bytes != (long) count * ba.allotrope$vertexSize()) return;
+        if (bytes <= 0 || bytes != (long) count * stride) return;
         if (bytesCached + bytes > MAX_BYTES || size >= MAX_ENTRIES) return;
 
-        store(submit.quads(), type, hash, Arrays.copyOf(key, keyLen), buf.allotrope$pointer() + startOffset, count, (int) bytes, tx, ty, tz);
+        store(submit.quads(), type, hash, Arrays.copyOf(key, keyLen), buf.allotrope$pointer() + startOffset, count, (int) bytes, stride, tx, ty, tz);
     }
 
     private static void replay(BufferBuilderAccess ba, Entry e, float ntx, float nty, float ntz) {
         long dst = ba.allotrope$buffer().reserve(e.bytes);
+        int stride = e.stride;
         float dx = ntx - e.tx, dy = nty - e.ty, dz = ntz - e.tz;
         if (ModelCache.EXACT || (dx == 0.0F && dy == 0.0F && dz == 0.0F)) {
             MemoryUtil.memCopy(e.address, dst, e.bytes);
         } else {
             long s = e.address, d = dst;
-            for (int i = e.vertices; i > 0; i--, s += 36, d += 36) {
+            int tail = stride - 12;
+            for (int i = e.vertices; i > 0; i--, s += stride, d += stride) {
                 MemoryUtil.memPutFloat(d, MemoryUtil.memGetFloat(s) + dx);
                 MemoryUtil.memPutFloat(d + 4, MemoryUtil.memGetFloat(s + 4) + dy);
                 MemoryUtil.memPutFloat(d + 8, MemoryUtil.memGetFloat(s + 8) + dz);
-                MemoryUtil.memPutLong(d + 12, MemoryUtil.memGetLong(s + 12));
-                MemoryUtil.memPutLong(d + 20, MemoryUtil.memGetLong(s + 20));
-                MemoryUtil.memPutLong(d + 28, MemoryUtil.memGetLong(s + 28));
+                MemoryUtil.memCopy(s + 12, d + 12, tail);
             }
         }
         ba.allotrope$setVertices(ba.allotrope$vertices() + e.vertices);
-        ba.allotrope$setVertexPointer(dst + e.bytes - 36);
+        ba.allotrope$setVertexPointer(dst + e.bytes - stride);
         ba.allotrope$setElementsToFill(0);
     }
 
@@ -202,7 +210,7 @@ public final class ItemQuadCache {
     }
 
     private static void store(Object quads, RenderType type, long hash, int[] keyCopy, long srcAddr,
-                              int vertices, int bytes, float etx, float ety, float etz) {
+                              int vertices, int bytes, int stride, float etx, float ety, float etz) {
         if ((size + 1) * 4 >= table.length * 3) {
             Entry[] old = table;
             Entry[] next = new Entry[old.length << 1];
@@ -231,6 +239,7 @@ public final class ItemQuadCache {
         MemoryUtil.memCopy(srcAddr, e.address, bytes);
         e.vertices = vertices;
         e.bytes = bytes;
+        e.stride = stride;
         e.tx = etx;
         e.ty = ety;
         e.tz = etz;

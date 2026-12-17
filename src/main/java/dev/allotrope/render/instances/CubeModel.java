@@ -15,7 +15,6 @@ import net.minecraft.util.Mth;
 import org.joml.Matrix3f;
 import org.joml.Matrix4f;
 import org.joml.Quaternionf;
-import org.joml.Vector3f;
 
 /** A render-thread-only traversal plan attached to the model, so reloads release plans with their roots. */
 public final class CubeModel {
@@ -29,10 +28,9 @@ public final class CubeModel {
     public static long models, boxes, draws;
     public static final CubeModel UNSUPPORTED = new CubeModel(null, null, null, null, 0);
 
-    private static final int MAX_DEPTH = 16;
+    static final int MAX_DEPTH = 16;
     private static final Matrix4f[] M4_STACK = new Matrix4f[MAX_DEPTH];
     private static final Matrix3f[] M3_STACK = new Matrix3f[MAX_DEPTH];
-    private static final Vector3f SCRATCH = new Vector3f();
     private static final Quaternionf SCRATCH_QUAT = new Quaternionf();
 
     static {
@@ -103,13 +101,10 @@ public final class CubeModel {
             throw new IllegalStateException("Invalid instance reservation");
         }
         PoseStack.Pose root = stack.last();
-        M4_STACK[0].set(root.pose());
-        M3_STACK[0].set(root.normal());
-        boolean trusted = ((PoseAccess) (Object) root).allotrope$trustedNormals();
-        long end = emitFast(base, limit, 0, trusted, ARGB.toABGR(tint), overlay & 0xffffffffL | (long) light << 32);
-        int n = (int) (end - base) / STRIDE;
+        int n = emitToAddress(base, limit, root, tint, overlay, light, M4_STACK, M3_STACK, SCRATCH_QUAT);
+        long end = base + (long) n * STRIDE;
         if (n != count) {
-            storage.allotrope$setWriteOffset(start + n * STRIDE);
+            storage.allotrope$setWriteOffset(start + (long) n * STRIDE);
             if (n == 0) return 0;
         }
         builder.allotrope$setVertices(builder.allotrope$vertices() + n);
@@ -121,31 +116,80 @@ public final class CubeModel {
         return n;
     }
 
-    private long emitFast(long ptr, long limit, int depth, boolean trusted, int color, long lights) {
+    int emitToAddress(long base, long limit, PoseStack.Pose root, int tint, int overlay, int light,
+                      Matrix4f[] m4Stack, Matrix3f[] m3Stack, Quaternionf scratchQuat) {
+        if (count == 0) return 0;
+        m4Stack[0].set(root.pose());
+        m3Stack[0].set(root.normal());
+        boolean trusted = ((PoseAccess) (Object) root).allotrope$trustedNormals();
+        long end = emitFast(base, limit, 0, trusted, ARGB.toABGR(tint), overlay & 0xffffffffL | (long) light << 32,
+                m4Stack, m3Stack, scratchQuat);
+        return (int) ((end - base) / STRIDE);
+    }
+
+    private long emitFast(long ptr, long limit, int depth, boolean trusted, int color, long lights,
+                          Matrix4f[] m4Stack, Matrix3f[] m3Stack, Quaternionf scratchQuat) {
         if (!part.visible || count == 0) return ptr;
+
+        float px = part.x, py = part.y, pz = part.z;
+        float xr = part.xRot, yr = part.yRot, zr = part.zRot;
+        float xs = part.xScale, ys = part.yScale, zs = part.zScale;
+
+        // Fast path for unrotated, unscaled leaf parts: avoid copying Matrix4f + Matrix3f completely.
+        if (children.length == 0 && xr == 0.0F && yr == 0.0F && zr == 0.0F
+                && xs == 1.0F && ys == 1.0F && zs == 1.0F) {
+            if (!part.skipDraw && geometry.length != 0) {
+                if (limit - ptr < (long) geometry.length * STRIDE) throw new IllegalStateException("Instance range exceeded");
+                Matrix4f pm4 = m4Stack[depth];
+                Matrix3f pm3 = m3Stack[depth];
+                int nx, ny, nz;
+                if (trusted) {
+                    nx = pack(pm3.m00, pm3.m01, pm3.m02);
+                    ny = pack(pm3.m10, pm3.m11, pm3.m12);
+                    nz = pack(pm3.m20, pm3.m21, pm3.m22);
+                } else {
+                    nx = packNormalized(pm3.m00, pm3.m01, pm3.m02);
+                    ny = packNormalized(pm3.m10, pm3.m11, pm3.m12);
+                    nz = packNormalized(pm3.m20, pm3.m21, pm3.m22);
+                }
+                if (px == 0.0F && py == 0.0F && pz == 0.0F) {
+                    for (Box box : geometry) {
+                        box.write(ptr, pm4, nx, ny, nz, color, lights);
+                        ptr += STRIDE;
+                    }
+                } else {
+                    float ox = px * (1.0F / 16.0F);
+                    float oy = py * (1.0F / 16.0F);
+                    float oz = pz * (1.0F / 16.0F);
+                    for (Box box : geometry) {
+                        box.writeOffset(ptr, pm4, ox, oy, oz, nx, ny, nz, color, lights);
+                        ptr += STRIDE;
+                    }
+                }
+            }
+            return ptr;
+        }
+
         int nextDepth = depth + 1;
         if (nextDepth >= MAX_DEPTH) {
             throw new IllegalStateException("ModelPart hierarchy exceeded max depth " + MAX_DEPTH);
         }
-        Matrix4f m4 = M4_STACK[nextDepth].set(M4_STACK[depth]);
-        Matrix3f m3 = M3_STACK[nextDepth].set(M3_STACK[depth]);
+        Matrix4f m4 = m4Stack[nextDepth].set(m4Stack[depth]);
+        Matrix3f m3 = m3Stack[nextDepth].set(m3Stack[depth]);
         boolean partTrusted = trusted;
 
-        float px = part.x, py = part.y, pz = part.z;
         if (px != 0.0F || py != 0.0F || pz != 0.0F) {
             m4.translate(px * (1.0F / 16.0F), py * (1.0F / 16.0F), pz * (1.0F / 16.0F));
         }
-        float xr = part.xRot, yr = part.yRot, zr = part.zRot;
         if (xr != 0.0F || yr != 0.0F || zr != 0.0F) {
             if (SODIUM) {
                 rotatePairZYX(m4, m3, zr, yr, xr);
             } else {
-                SCRATCH_QUAT.rotationZYX(zr, yr, xr);
-                m4.rotate(SCRATCH_QUAT);
-                m3.rotate(SCRATCH_QUAT);
+                scratchQuat.rotationZYX(zr, yr, xr);
+                m4.rotate(scratchQuat);
+                m3.rotate(scratchQuat);
             }
         }
-        float xs = part.xScale, ys = part.yScale, zs = part.zScale;
         if (xs != 1.0F || ys != 1.0F || zs != 1.0F) {
             m4.scale(xs, ys, zs);
             if (Math.abs(xs) == Math.abs(ys) && Math.abs(ys) == Math.abs(zs)) {
@@ -173,12 +217,12 @@ public final class CubeModel {
                 nz = packNormalized(m3.m20, m3.m21, m3.m22);
             }
             for (Box box : geometry) {
-                box.write(ptr, m4, SCRATCH, SODIUM, nx, ny, nz, color, lights);
+                box.write(ptr, m4, nx, ny, nz, color, lights);
                 ptr += STRIDE;
             }
         }
         for (CubeModel child : children) {
-            ptr = child.emitFast(ptr, limit, nextDepth, partTrusted, color, lights);
+            ptr = child.emitFast(ptr, limit, nextDepth, partTrusted, color, lights, m4Stack, m3Stack, scratchQuat);
         }
         return ptr;
     }

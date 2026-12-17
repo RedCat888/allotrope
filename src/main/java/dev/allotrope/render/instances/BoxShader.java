@@ -30,21 +30,17 @@ final class BoxShader {
 
     private static final String ATTRIBUTES = """
             layout(location = 0) in vec3 Position;
-            layout(location = 1) in vec3 P1;
-            layout(location = 2) in vec3 P2;
-            layout(location = 3) in vec3 P3;
-            layout(location = 4) in vec3 P4;
-            layout(location = 5) in vec3 P5;
-            layout(location = 6) in vec3 P6;
-            layout(location = 7) in vec3 P7;
-            layout(location = 8) in vec4 U;
-            layout(location = 9) in vec4 UV;
-            layout(location = 10) in vec2 VFlip;
-            layout(location = 11) in vec3 NX;
-            layout(location = 12) in vec3 NY;
-            layout(location = 13) in vec3 NZ;
-            layout(location = 14) in vec4 Color;
-            layout(location = 15) in ivec4 Lights;
+            layout(location = 1) in vec3 EX;
+            layout(location = 2) in vec3 EY;
+            layout(location = 3) in vec3 EZ;
+            layout(location = 4) in vec4 U;
+            layout(location = 5) in vec4 UV;
+            layout(location = 6) in vec2 VFlip;
+            layout(location = 7) in vec3 NX;
+            layout(location = 8) in vec3 NY;
+            layout(location = 9) in vec3 NZ;
+            layout(location = 10) in vec4 Color;
+            layout(location = 11) in ivec4 Lights;
             """;
 
     private static final String DECODE = """
@@ -60,8 +56,10 @@ final class BoxShader {
             }
             #endif
             int corner = corners[id];
-            vec3 points[8] = vec3[8](Position, P1, P2, P3, P4, P5, P6, P7);
-            vec3 boxPosition = points[corner];
+            vec3 boxPosition = Position;
+            if ((corner & 1) != 0) boxPosition += EX;
+            if ((corner & 2) != 0) boxPosition += EY;
+            if ((corner & 4) != 0) boxPosition += EZ;
             vec3 xNormal = flip ? -NX : NX;
             vec3 normals[6] = vec3[6](-NY, NY, -xNormal, -NZ, xNormal, NZ);
             vec3 Normal = normals[face];

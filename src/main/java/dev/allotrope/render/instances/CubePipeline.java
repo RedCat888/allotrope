@@ -34,13 +34,9 @@ public final class CubePipeline extends RenderPipeline {
     private static final Map<RenderPipeline, CubePipeline> SUPPORTED = new IdentityHashMap<>();
     public static final VertexFormat FORMAT = VertexFormat.builder(1)
             .addAttribute("Position", GpuFormat.RGB32_FLOAT)
-            .addAttribute("P1", GpuFormat.RGB32_FLOAT)
-            .addAttribute("P2", GpuFormat.RGB32_FLOAT)
-            .addAttribute("P3", GpuFormat.RGB32_FLOAT)
-            .addAttribute("P4", GpuFormat.RGB32_FLOAT)
-            .addAttribute("P5", GpuFormat.RGB32_FLOAT)
-            .addAttribute("P6", GpuFormat.RGB32_FLOAT)
-            .addAttribute("P7", GpuFormat.RGB32_FLOAT)
+            .addAttribute("EX", GpuFormat.RGB32_FLOAT)
+            .addAttribute("EY", GpuFormat.RGB32_FLOAT)
+            .addAttribute("EZ", GpuFormat.RGB32_FLOAT)
             .addAttribute("U", GpuFormat.RGBA32_FLOAT)
             .addAttribute("UV", GpuFormat.RGBA32_FLOAT)
             .addAttribute("VFlip", GpuFormat.RG32_FLOAT)
@@ -67,6 +63,7 @@ public final class CubePipeline extends RenderPipeline {
     /** Rebuild the whitelist only after a successful resource reload. Never specialize an unfamiliar shader. */
     public static void install(PipelineCache cache) {
         SUPPORTED.clear();
+        ParallelCubeBatch.clearCaches();
         if (cache == null || ByteOrder.nativeOrder() != ByteOrder.LITTLE_ENDIAN
                 || FORMAT.getVertexSize() != InstanceLimits.STRIDE || FORMAT.getStepRate() != 1) return;
         try {

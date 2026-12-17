@@ -21,10 +21,12 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 @Mixin(Entity.class)
 public abstract class EntitySharedFlagsMixin {
     @Shadow @Final protected static EntityDataAccessor<Byte> DATA_SHARED_FLAGS_ID;
+    @Shadow @Final private static EntityDataAccessor<Boolean> DATA_CUSTOM_NAME_VISIBLE;
     @Shadow @Final protected static EntityDataAccessor<Pose> DATA_POSE;
     @Shadow @Final protected SynchedEntityData entityData;
 
     @Unique private byte allotrope$sharedFlags;
+    @Unique private boolean allotrope$customNameVisible;
     @Unique private Pose allotrope$pose = Pose.STANDING;
 
     /**
@@ -34,6 +36,15 @@ public abstract class EntitySharedFlagsMixin {
     @Overwrite
     protected boolean getSharedFlag(int flag) {
         return (this.allotrope$sharedFlags & (1 << flag)) != 0;
+    }
+
+    /**
+     * @author allotrope
+     * @reason read primitive cached customNameVisible flag instead of SynchedEntityData.get + Boolean unboxing
+     */
+    @Overwrite
+    public boolean isCustomNameVisible() {
+        return this.allotrope$customNameVisible;
     }
 
     /**
@@ -54,6 +65,11 @@ public abstract class EntitySharedFlagsMixin {
         }
     }
 
+    @Inject(method = "setCustomNameVisible", at = @At("TAIL"))
+    private void allotrope$syncSetCustomNameVisible(boolean visible, CallbackInfo ci) {
+        this.allotrope$customNameVisible = visible;
+    }
+
     @Inject(method = "setPose", at = @At("TAIL"))
     private void allotrope$syncSetPose(Pose pose, CallbackInfo ci) {
         this.allotrope$pose = pose;
@@ -63,6 +79,8 @@ public abstract class EntitySharedFlagsMixin {
     private void allotrope$syncFromNetwork(EntityDataAccessor<?> accessor, CallbackInfo ci) {
         if (DATA_SHARED_FLAGS_ID.equals(accessor)) {
             this.allotrope$sharedFlags = this.entityData.get(DATA_SHARED_FLAGS_ID);
+        } else if (DATA_CUSTOM_NAME_VISIBLE.equals(accessor)) {
+            this.allotrope$customNameVisible = this.entityData.get(DATA_CUSTOM_NAME_VISIBLE);
         } else if (DATA_POSE.equals(accessor)) {
             this.allotrope$pose = this.entityData.get(DATA_POSE);
         }

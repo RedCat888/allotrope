@@ -41,11 +41,10 @@ public final class ParallelCubeBatch {
     private static final Lane[] LANES = new Lane[MAX_LANES];
     private static final Thread[] WORKERS = new Thread[NUM_WORKERS];
     private static final AtomicInteger GENERATION = new AtomicInteger(0);
-    private static final AtomicInteger REMAINING = new AtomicInteger(0);
+    private static final AtomicInteger COMPLETED_BUCKETS = new AtomicInteger(0);
     private static final AtomicInteger NEXT_BUCKET = new AtomicInteger(0);
     private static volatile int activeBucketCount;
     private static volatile List<ModelFeatureRenderer.Submit<?>> currentSubmits;
-    private static volatile Thread currentRenderThread;
     private static volatile boolean poolStarted;
     private static volatile long frameCounter = 1;
 
@@ -99,24 +98,21 @@ public final class ParallelCubeBatch {
         int seenGen = 0;
         while (true) {
             int g = GENERATION.get();
-            if (g == seenGen) {
-                // Brief spin for back-to-back frames at high FPS before parking
+            if ((g & 1) == 0 || g == seenGen) {
                 int spins = 0;
-                while ((g = GENERATION.get()) == seenGen && spins < 400) {
-                    Thread.onSpinWait();
-                    spins++;
-                }
-                if (g == seenGen) {
-                    LockSupport.park();
-                    continue;
+                while (((g = GENERATION.get()) & 1) == 0 || g == seenGen) {
+                    if (spins < 600) {
+                        Thread.onSpinWait();
+                        spins++;
+                    } else {
+                        LockSupport.park();
+                        spins = 0;
+                    }
                 }
             }
             seenGen = g;
             if (lane.active) {
-                lane.run(frameCounter);
-                if (REMAINING.decrementAndGet() == 0) {
-                    LockSupport.unpark(currentRenderThread);
-                }
+                lane.run(frameCounter, g);
             }
         }
     }
@@ -131,7 +127,7 @@ public final class ParallelCubeBatch {
             List<ModelFeatureRenderer.Submit<?>> submits,
             FallbackRunner fallback
     ) {
-        if (!ENABLED || !CubeModel.enabled || !group.canReorder) {
+        if (!ENABLED || !CubeModel.enabled || !group.canReorder || ParallelEntityPipeline.shouldSkipParallelCubeBatch()) {
             return false;
         }
         int n = submits.size();
@@ -197,35 +193,39 @@ public final class ParallelCubeBatch {
             ACTIVE_BUCKETS.set(j + 1, key);
         }
 
-        // Dynamic work-stealing across active lanes: largest buckets first so no lane sits idle waiting on stragglers.
+        // Dynamic work-stealing with bucket-completion barrier (odd GENERATION = open, even = closed).
+        // Render thread never waits for slow-to-wake workers once all buckets are completed.
         int activeLanes = Math.min(numBuckets, MAX_LANES);
         currentSubmits = submits;
-        currentRenderThread = Thread.currentThread();
         activeBucketCount = numBuckets;
         NEXT_BUCKET.set(0);
+        COMPLETED_BUCKETS.set(0);
         for (int l = 0; l < MAX_LANES; l++) {
             LANES[l].reset();
         }
 
+        int openGen = GENERATION.get() + 1; // guaranteed odd
         int workerTasks = activeLanes - 1;
         if (workerTasks > 0) {
             for (int l = 1; l < activeLanes; l++) {
                 LANES[l].active = true;
             }
-            REMAINING.set(workerTasks);
-            GENERATION.incrementAndGet();
+            GENERATION.set(openGen);
             for (int l = 1; l < activeLanes; l++) {
                 LockSupport.unpark(WORKERS[l - 1]);
             }
+        } else {
+            GENERATION.set(openGen);
         }
 
         // Render thread executes lane 0 concurrently, pulling buckets until queue is empty
-        LANES[0].run(frameCounter);
+        LANES[0].run(frameCounter, openGen);
 
-        // Join workers with ultra-low-latency spin
-        while (REMAINING.get() > 0) {
+        // Wait ONLY for all buckets to complete (never for un-woken workers)
+        while (COMPLETED_BUCKETS.get() < numBuckets) {
             Thread.onSpinWait();
         }
+        GENERATION.set(openGen + 1); // even = closed; late-waking workers skip immediately
 
         // Assemble staged draws in exact original submit order (0-diff visual parity)
         CubeBatch batch = null;
@@ -326,11 +326,14 @@ public final class ParallelCubeBatch {
         }
 
         @SuppressWarnings("unchecked")
-        void run(long frame) {
+        void run(long frame, int expectedGen) {
             List<ModelFeatureRenderer.Submit<?>> list = currentSubmits;
             int totalBuckets = activeBucketCount;
-            int bi;
-            while ((bi = NEXT_BUCKET.getAndIncrement()) < totalBuckets) {
+            while (GENERATION.get() == expectedGen) {
+                int bi = NEXT_BUCKET.getAndIncrement();
+                if (bi >= totalBuckets) {
+                    break;
+                }
                 Bucket b = ACTIVE_BUCKETS.get(bi);
                 LaneCache cache = b.cache;
                 cache.beginFrame(frame);
@@ -361,6 +364,7 @@ public final class ParallelCubeBatch {
                         outBoxes[idx] = -1;
                     }
                 }
+                COMPLETED_BUCKETS.incrementAndGet();
             }
         }
     }

@@ -53,6 +53,10 @@ public final class Modules {
         if (mixinClassName.endsWith(".WalkNodeEvaluatorMixin")) {
             return !LITHIUM; // Lithium rewrites WalkNodeEvaluator.getPathTypeFromState
         }
+        if (mixinClassName.equals("dev.allotrope.mixin.alloc_frame.FrontendRenderPassMixin")
+                || mixinClassName.equals("dev.allotrope.mixin.alloc_frame.SubmitNodeStorageMixin")) {
+            return !AllotropeConfig.enabled("render_fast"); // superseded by render_fast equivalents
+        }
         return true;
     }
 }

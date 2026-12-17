@@ -16,6 +16,7 @@ import org.lwjgl.system.MemoryUtil;
 
 /** Each contiguous run gets its own draw and independent emitted count. Splitting never reorders models. */
 public final class CubeBatch implements Function<OitStage, RenderPipeline> {
+    public static final int MAX_BOXES = InstanceLimits.MAX_BOXES;
     private final RenderType type;
     private final CubePipeline pipeline;
     private final StagedVertexBuffer staging;
@@ -41,6 +42,14 @@ public final class CubeBatch implements Function<OitStage, RenderPipeline> {
         return type == next && boxes <= InstanceLimits.MAX_BOXES - emitted;
     }
 
+    public int remainingBoxes() {
+        return InstanceLimits.MAX_BOXES - emitted;
+    }
+
+    public boolean sameType(RenderType next) {
+        return type == next;
+    }
+
     public void appendPrecomputed(long srcPtr, int boxes) {
         if (boxes <= 0) return;
         var builder = (BufferBuilderAccess) staging.getVertexBuilder(draw);
@@ -58,6 +67,36 @@ public final class CubeBatch implements Function<OitStage, RenderPipeline> {
         if (CubeModel.STATS) {
             CubeModel.models++;
             CubeModel.boxes += boxes;
+        }
+    }
+
+    /**
+     * Appends {@code count} precomputed spans [{@code start} .. {@code start + count}) totalling {@code totalBoxes}
+     * with a single {@code getVertexBuilder} lookup and a single {@code reserve} call.
+     */
+    public void appendSpans(long[] ptrs, int[] boxes, int start, int count, int totalBoxes) {
+        if (totalBoxes <= 0 || count <= 0) return;
+        var builder = (BufferBuilderAccess) staging.getVertexBuilder(draw);
+        if (!acceptsBoxes(type, totalBoxes) || !builder.allotrope$building() || builder.allotrope$elementsToFill() != 0
+                || builder.allotrope$format() != CubePipeline.FORMAT || builder.allotrope$vertexSize() != InstanceLimits.STRIDE
+                || builder.allotrope$vertices() != emitted) {
+            throw new IllegalStateException("Unexpected staged instance builder");
+        }
+        int totalBytes = totalBoxes * InstanceLimits.STRIDE;
+        long dst = builder.allotrope$buffer().reserve(totalBytes);
+        long cur = dst;
+        int end = start + count;
+        for (int i = start; i < end; i++) {
+            int bytes = boxes[i] * InstanceLimits.STRIDE;
+            MemoryUtil.memCopy(ptrs[i], cur, bytes);
+            cur += bytes;
+        }
+        builder.allotrope$setVertices(builder.allotrope$vertices() + totalBoxes);
+        builder.allotrope$setVertexPointer(dst + totalBytes - InstanceLimits.STRIDE);
+        emitted += totalBoxes;
+        if (CubeModel.STATS) {
+            CubeModel.models += count;
+            CubeModel.boxes += totalBoxes;
         }
     }
 

@@ -5,7 +5,11 @@ import dev.allotrope.Allotrope;
 import dev.allotrope.render.instances.CubeBatch;
 import dev.allotrope.render.instances.CubeModel;
 import dev.allotrope.render.instances.CubePipeline;
+import dev.allotrope.render.instances.DeferredPrecomputedToken;
 import dev.allotrope.render.instances.ParallelCubeBatch;
+import dev.allotrope.render.instances.ParallelEntityPipeline;
+import dev.allotrope.render.instances.PrecomputedBatchToken;
+import dev.allotrope.render.instances.PrecomputedModelToken;
 import dev.allotrope.render.instances.RejectStats;
 import java.util.List;
 import net.minecraft.client.renderer.entity.state.LivingEntityRenderState;
@@ -46,6 +50,60 @@ public abstract class ModelFeatureRendererMixin extends RenderTypeFeatureRendere
     private <S> void allotrope$instance(ModelFeatureRenderer.Submit<S> submit, CallbackInfo ci) {
         CubeBatch previous = allotrope$batch;
         allotrope$batch = null;
+        Object state = submit.state();
+        if (state == DeferredPrecomputedToken.INSTANCE) {
+            if (CubeModel.enabled && currentGroup.canReorder) {
+                ParallelEntityPipeline.joinAndFlushDeferred(currentGroup);
+            } else {
+                ParallelEntityPipeline.cancelDeferred();
+            }
+            ci.cancel();
+            return;
+        }
+        if (state instanceof PrecomputedBatchToken batchTok) {
+            if (CubeModel.enabled && currentGroup.canReorder && batchTok.totalBoxes > 0) {
+                RenderType type = submit.renderType();
+                CubeBatch b = previous != null && previous.sameType(type) ? previous : null;
+                int spanCount = batchTok.spanCount;
+                long[] ptrs = batchTok.ptrs;
+                int[] boxes = batchTok.boxes;
+                if (b != null && b.remainingBoxes() >= batchTok.totalBoxes) {
+                    b.appendSpans(ptrs, boxes, 0, spanCount, batchTok.totalBoxes);
+                } else if (batchTok.totalBoxes <= CubeBatch.MAX_BOXES) {
+                    b = new CubeBatch(currentGroup, type, batchTok.pipeline);
+                    b.appendSpans(ptrs, boxes, 0, spanCount, batchTok.totalBoxes);
+                } else {
+                    // Split cleanly at span boundaries to stay within MAX_BOXES per draw
+                    int idx = 0;
+                    while (idx < spanCount) {
+                        if (b == null || b.remainingBoxes() < boxes[idx]) {
+                            b = new CubeBatch(currentGroup, type, batchTok.pipeline);
+                        }
+                        int cap = b.remainingBoxes();
+                        int runStart = idx;
+                        int runBoxes = 0;
+                        while (idx < spanCount && runBoxes + boxes[idx] <= cap) {
+                            runBoxes += boxes[idx];
+                            idx++;
+                        }
+                        b.appendSpans(ptrs, boxes, runStart, idx - runStart, runBoxes);
+                    }
+                }
+                allotrope$batch = b;
+            }
+            ci.cancel();
+            return;
+        }
+        if (state instanceof PrecomputedModelToken tok) {
+            if (CubeModel.enabled && currentGroup.canReorder && tok.boxes > 0) {
+                RenderType type = submit.renderType();
+                allotrope$batch = previous != null && previous.acceptsBoxes(type, tok.boxes)
+                        ? previous : new CubeBatch(currentGroup, type, tok.pipeline);
+                allotrope$batch.appendPrecomputed(tok.ptr, tok.boxes);
+            }
+            ci.cancel();
+            return;
+        }
         if (!CubeModel.enabled || !currentGroup.canReorder || !(submit.state() instanceof LivingEntityRenderState)
                 || submit.uvMapping() != null || submit.sheetedDecalPose() != null) {
             if (CubeModel.STATS) {

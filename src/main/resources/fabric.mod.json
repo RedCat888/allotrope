@@ -1,0 +1,30 @@
+{
+  "schemaVersion": 1,
+  "id": "allotrope",
+  "version": "${version}",
+  "name": "Allotrope",
+  "description": "Fabric performance mod focused on entity and block-entity rendering: model vertex caching, block-entity extraction fast paths, and allocation reductions. Runs standalone or alongside Sodium and Lithium.",
+  "authors": ["Armaan Ansari"],
+  "contact": {
+    "homepage": "https://github.com/RedCat888/allotrope",
+    "sources": "https://github.com/RedCat888/allotrope",
+    "issues": "https://github.com/RedCat888/allotrope/issues"
+  },
+  "license": "LGPL-3.0-only",
+  "icon": "assets/allotrope/icon.png",
+  "environment": "*",
+  "entrypoints": {
+    "main": ["dev.allotrope.Allotrope"]
+  },
+  "mixins": ["allotrope.mixins.json"],
+  "accessWidener": "allotrope.accesswidener",
+  "depends": {
+    "fabricloader": ">=0.19.0",
+    "minecraft": "26.4.x",
+    "java": ">=25"
+  },
+  "suggests": {
+    "sodium": ">=0.9.4",
+    "lithium": ">=0.27.0"
+  }
+}

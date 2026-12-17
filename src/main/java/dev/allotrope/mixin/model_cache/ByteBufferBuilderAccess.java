@@ -8,4 +8,5 @@ import org.spongepowered.asm.mixin.gen.Accessor;
 public interface ByteBufferBuilderAccess {
     @Accessor("pointer") long allotrope$pointer();
     @Accessor("writeOffset") long allotrope$writeOffset();
+    @Accessor("writeOffset") void allotrope$setWriteOffset(long writeOffset);
 }

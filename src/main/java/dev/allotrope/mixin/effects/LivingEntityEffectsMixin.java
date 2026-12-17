@@ -12,11 +12,12 @@ import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 /**
- * Server-side {@code tickEffects} allocates a key-set iterator every tick for every living entity, even with no
- * active effects (the common case). With none there is nothing to tick or remove, so skip the method entirely.
- * The client branch (effect particles) is untouched.
+ * Fast-paths {@code tickEffects}, {@code hasEffect}, and {@code getEffect} when {@code activeEffects} is empty
+ * (the common case for mobs). Avoids key-set iterator allocations on server ticks and {@code HashMap.hash}/lookup
+ * during client-side glowing checks ({@code LivingEntity.isCurrentlyGlowing}).
  */
 @Mixin(LivingEntity.class)
 public abstract class LivingEntityEffectsMixin {
@@ -26,6 +27,20 @@ public abstract class LivingEntityEffectsMixin {
     private void allotrope$skipEmpty(CallbackInfo ci) {
         if (this.activeEffects.isEmpty() && ((LivingEntity) (Object) this).level() instanceof ServerLevel) {
             ci.cancel();
+        }
+    }
+
+    @Inject(method = "hasEffect", at = @At("HEAD"), cancellable = true)
+    private void allotrope$fastHasEffect(Holder<MobEffect> effect, CallbackInfoReturnable<Boolean> cir) {
+        if (this.activeEffects.isEmpty()) {
+            cir.setReturnValue(false);
+        }
+    }
+
+    @Inject(method = "getEffect", at = @At("HEAD"), cancellable = true)
+    private void allotrope$fastGetEffect(Holder<MobEffect> effect, CallbackInfoReturnable<MobEffectInstance> cir) {
+        if (this.activeEffects.isEmpty()) {
+            cir.setReturnValue(null);
         }
     }
 }

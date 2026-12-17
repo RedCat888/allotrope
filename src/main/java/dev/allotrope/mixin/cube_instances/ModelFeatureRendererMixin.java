@@ -1,0 +1,79 @@
+package dev.allotrope.mixin.cube_instances;
+
+import com.mojang.blaze3d.vertex.PoseStack;
+import dev.allotrope.Allotrope;
+import dev.allotrope.render.instances.CubeBatch;
+import dev.allotrope.render.instances.CubeModel;
+import dev.allotrope.render.instances.CubePipeline;
+import dev.allotrope.render.instances.RejectStats;
+import java.util.List;
+import net.minecraft.client.renderer.entity.state.LivingEntityRenderState;
+import net.minecraft.client.renderer.feature.FeatureFrameContext;
+import net.minecraft.client.renderer.feature.ModelFeatureRenderer;
+import net.minecraft.client.renderer.feature.RenderTypeFeatureRenderer;
+import net.minecraft.client.renderer.rendertype.RenderType;
+import org.spongepowered.asm.mixin.Final;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.Unique;
+import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+@Mixin(ModelFeatureRenderer.class)
+public abstract class ModelFeatureRendererMixin extends RenderTypeFeatureRenderer<ModelFeatureRenderer.Submit<?>> {
+    @Shadow @Final private PoseStack poseStack;
+    @Unique private CubeBatch allotrope$batch;
+    @Unique private int allotrope$groups;
+
+    @Inject(method = "prepareModel", at = @At("HEAD"), cancellable = true)
+    private <S> void allotrope$instance(ModelFeatureRenderer.Submit<S> submit, CallbackInfo ci) {
+        CubeBatch previous = allotrope$batch;
+        allotrope$batch = null;
+        if (!CubeModel.enabled || !currentGroup.canReorder || !(submit.state() instanceof LivingEntityRenderState)
+                || submit.uvMapping() != null || submit.sheetedDecalPose() != null) {
+            if (CubeModel.STATS) {
+                if (!CubeModel.enabled) RejectStats.disabled++;
+                else if (!currentGroup.canReorder) RejectStats.ordered++;
+                else if (!(submit.state() instanceof LivingEntityRenderState)) RejectStats.notLiving++;
+                else RejectStats.uvOrDecal++;
+            }
+            return;
+        }
+        RenderType type = submit.renderType();
+        CubePipeline pipeline = CubePipeline.forPipeline(type.nonOitPipeline);
+        if (pipeline == null || type.sortOnUpload()) {
+            if (CubeModel.STATS) {
+                if (pipeline == null) {
+                    RejectStats.pipeline++;
+                    RejectStats.PIPELINES.merge(String.valueOf(type.nonOitPipeline == null ? null : type.nonOitPipeline.getLocation()), 1L, Long::sum);
+                } else RejectStats.sorted++;
+            }
+            return;
+        }
+        CubeModel model = ((CubeModel.Holder) submit.model()).allotrope$boxes();
+        if (model == CubeModel.UNSUPPORTED) {
+            if (CubeModel.STATS) {
+                RejectStats.unsupported++;
+                RejectStats.MODELS.merge(submit.model().getClass().getSimpleName(), 1L, Long::sum);
+            }
+            return;
+        }
+
+        allotrope$batch = previous != null && previous.accepts(type, model)
+                ? previous : new CubeBatch(currentGroup, type, pipeline);
+        poseStack.last().set(submit.pose());
+        submit.model().setupAnim(submit.state());
+        allotrope$batch.emit(submit.model(), model, poseStack, submit.tintedColor(), submit.overlayCoords(), submit.lightCoords());
+        ci.cancel();
+    }
+
+    @Inject(method = "buildGroup", at = @At("RETURN"))
+    private void allotrope$finish(FeatureFrameContext context, List<ModelFeatureRenderer.Submit<?>> submits, CallbackInfo ci) {
+        allotrope$batch = null;
+        if (CubeModel.STATS && ++allotrope$groups % 500 == 0) {
+            Allotrope.LOG.info("[cube_instances] models={} boxes={} draws={}", CubeModel.models, CubeModel.boxes, CubeModel.draws);
+            Allotrope.LOG.info("[cube_instances] rejects {}", RejectStats.summary());
+        }
+    }
+}

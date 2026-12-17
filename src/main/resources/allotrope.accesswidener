@@ -13,3 +13,12 @@ accessible field net/minecraft/world/level/block/entity/ChestLidController shoul
 accessible field net/minecraft/world/level/block/entity/ChestLidController openness F
 accessible field net/minecraft/world/level/block/entity/ChestLidController oOpenness F
 accessible field net/minecraft/world/level/block/entity/SkullBlockEntity isAnimating Z
+accessible class net/minecraft/client/renderer/feature/RenderTypeFeatureRenderer$Group
+accessible field net/minecraft/client/renderer/feature/RenderTypeFeatureRenderer currentGroup Lnet/minecraft/client/renderer/feature/RenderTypeFeatureRenderer$Group;
+accessible field net/minecraft/client/renderer/feature/RenderTypeFeatureRenderer$Group canReorder Z
+accessible field net/minecraft/client/renderer/feature/RenderTypeFeatureRenderer$Group stagedBuffer Lnet/minecraft/client/renderer/StagedVertexBuffer;
+accessible field net/minecraft/client/renderer/feature/RenderTypeFeatureRenderer$Group draws Ljava/util/List;
+accessible field net/minecraft/client/renderer/feature/RenderTypeFeatureRenderer$Group drawRenderTypes Ljava/util/List;
+accessible field net/minecraft/client/model/geom/ModelPart cubes Ljava/util/List;
+accessible field net/minecraft/client/model/geom/ModelPart children Ljava/util/Map;
+accessible field com/mojang/blaze3d/pipeline/PipelineCache shaderSource Lcom/mojang/blaze3d/pipeline/ShaderSource;

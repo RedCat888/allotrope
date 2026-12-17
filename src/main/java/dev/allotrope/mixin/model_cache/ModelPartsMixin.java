@@ -17,7 +17,7 @@ public abstract class ModelPartsMixin implements ModelCache.PartsHolder {
     @Unique private ModelPart[] allotrope$parts;
 
     @Override
-    public ModelPart[] allotrope$parts() {
+    public final ModelPart[] allotrope$parts() {
         ModelPart[] p = this.allotrope$parts;
         if (p == null) {
             p = this.allotrope$parts = this.allParts.toArray(new ModelPart[0]);
@@ -31,8 +31,12 @@ public abstract class ModelPartsMixin implements ModelCache.PartsHolder {
      */
     @Overwrite
     public final void resetPose() {
-        for (ModelPart part : this.allotrope$parts()) {
-            part.resetPose();
+        ModelPart[] parts = this.allotrope$parts;
+        if (parts == null) {
+            parts = this.allotrope$parts = this.allParts.toArray(new ModelPart[0]);
+        }
+        for (int i = 0, n = parts.length; i < n; i++) {
+            parts[i].resetPose();
         }
     }
 }

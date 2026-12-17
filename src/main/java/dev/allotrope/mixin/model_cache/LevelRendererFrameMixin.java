@@ -1,6 +1,8 @@
 package dev.allotrope.mixin.model_cache;
 
+import dev.allotrope.render.ItemQuadCache;
 import dev.allotrope.render.ModelCache;
+import dev.allotrope.render.instances.CubeCache;
 import net.minecraft.client.renderer.LevelRenderer;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
@@ -13,5 +15,7 @@ public abstract class LevelRendererFrameMixin {
             target = "Lnet/minecraft/client/renderer/feature/FeatureRenderDispatcher;prepareFrame(Lnet/minecraft/client/renderer/SubmitNodeStorage;)Lnet/minecraft/client/renderer/feature/FeatureRenderDispatcher$PreparedFrame;"))
     private void allotrope$endFrame(CallbackInfo ci) {
         ModelCache.endFrame();
+        ItemQuadCache.endFrame();
+        CubeCache.endFrame();
     }
 }

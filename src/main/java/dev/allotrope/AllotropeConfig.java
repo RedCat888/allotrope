@@ -31,8 +31,11 @@ public final class AllotropeConfig {
         // Server tick
         DEFAULTS.put("effects", true);         // skip effect iteration for entities without effects
         DEFAULTS.put("be_extract", true);      // single chests skip the per-frame level lookup for their own lid state
-        DEFAULTS.put("static_be", false);      // experimental: GPU-resident static block-entity geometry
+        DEFAULTS.put("static_be", true);       // GPU-resident static block-entity geometry
         DEFAULTS.put("model_cache", true);     // replay vertex output of entity models whose inputs didn't change
+        DEFAULTS.put("cube_instances", true);  // GPU cuboid instancing + instance-byte cache for living-entity models
+        DEFAULTS.put("entity_extract", true);  // fast renderer map, cached SCALE attribute, zero-alloc frustum AABB
+        DEFAULTS.put("render_fast", true);     // zero-stream render pass setup and deduplicated animated sprite marking
         DEFAULTS.put("present", false);        // opt-in: presentation and swapchain controls when VSync is off
         // System / startup
         DEFAULTS.put("thread_priority", false); // opt-in: prioritize render thread over server and background workers

@@ -12,11 +12,9 @@ import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 /**
- * {@code extractNameTags} reads NAME_TAG_DISTANCE / BELOW_NAME_DISTANCE through {@code getAttribute(..).getValue()},
- * i.e. {@code AttributeMap.getInstance -> computeIfAbsent -> AttributeSupplier.createInstance}; profiled at ~6% of
- * render-thread time with ~950 mobs. {@code getAttributeValue} returns the identical value (live instance if present,
- * else the supplier default) without materializing an instance. Client entities never sync attributes, so not
- * caching an instance has no observable effect.
+ * Skips reading {@code NAME_TAG_DISTANCE} / {@code BELOW_NAME_DISTANCE} attributes entirely when
+ * {@link #shouldShowName} is false (the vast majority of mobs), and uses {@code getAttributeValue} instead of
+ * {@code getAttribute().getValue()} when true to avoid materializing {@code AttributeInstance} objects.
  */
 @Mixin(LivingEntityRenderer.class)
 public abstract class LivingEntityRendererMixin<T extends LivingEntity, S extends LivingEntityRenderState> extends EntityRenderer<T, S> {
@@ -29,7 +27,16 @@ public abstract class LivingEntityRendererMixin<T extends LivingEntity, S extend
     @SuppressWarnings("unchecked")
     private void allotrope$extractNameTags(LivingEntity entity, LivingEntityRenderState state, float partialTicks, CallbackInfo ci) {
         ci.cancel();
+        if (this.entityRenderDispatcher.camera == null) {
+            return;
+        }
+        double distSq = this.entityRenderDispatcher.distanceToSqr(entity);
+        state.distanceToCameraSq = distSq;
+        if (!this.shouldShowName((T) entity, distSq)) {
+            return;
+        }
         this.extractNameTags((T) entity, (S) state, partialTicks,
-                entity.getAttributeValue(Attributes.NAME_TAG_DISTANCE), entity.getAttributeValue(Attributes.BELOW_NAME_DISTANCE));
+                entity.getAttributeValue(Attributes.NAME_TAG_DISTANCE),
+                entity.getAttributeValue(Attributes.BELOW_NAME_DISTANCE));
     }
 }

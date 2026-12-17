@@ -40,7 +40,8 @@ public final class Modules {
 
     /** Per-mixin compatibility gate. Returning false skips the mixin. */
     static boolean compatible(String module, String mixinClassName) {
-        if (mixinClassName.endsWith(".SodiumWorldRendererStaticBeMixin")) {
+        if (mixinClassName.endsWith(".SodiumWorldRendererStaticBeMixin")
+                || mixinClassName.endsWith(".SodiumSpriteTickMixin")) {
             return SODIUM;
         }
         if (mixinClassName.endsWith(".LevelExtractorStaticBeMixin")) {

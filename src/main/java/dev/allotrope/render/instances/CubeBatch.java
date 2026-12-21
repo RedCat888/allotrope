@@ -22,6 +22,7 @@ public final class CubeBatch implements Function<OitStage, RenderPipeline> {
     private final StagedVertexBuffer staging;
     private final StagedVertexBuffer.Draw draw;
     private int emitted;
+    private boolean directMode;
 
     public CubeBatch(RenderTypeFeatureRenderer.Group group, RenderType type, CubePipeline pipeline) {
         this.type = type;
@@ -35,11 +36,11 @@ public final class CubeBatch implements Function<OitStage, RenderPipeline> {
     }
 
     public boolean accepts(RenderType next, CubeModel model) {
-        return type == next && model.maxBoxes() <= InstanceLimits.MAX_BOXES - emitted;
+        return !directMode && type == next && model.maxBoxes() <= InstanceLimits.MAX_BOXES - emitted;
     }
 
     public boolean acceptsBoxes(RenderType next, int boxes) {
-        return type == next && boxes <= InstanceLimits.MAX_BOXES - emitted;
+        return !directMode && type == next && boxes <= InstanceLimits.MAX_BOXES - emitted;
     }
 
     public int remainingBoxes() {
@@ -71,11 +72,24 @@ public final class CubeBatch implements Function<OitStage, RenderPipeline> {
     }
 
     /**
-     * Appends {@code count} precomputed spans [{@code start} .. {@code start + count}) totalling {@code totalBoxes}
-     * with a single {@code getVertexBuilder} lookup and a single {@code reserve} call.
+     * Appends {@code count} precomputed spans [{@code start} .. {@code start + count}) totalling {@code totalBoxes}.
+     * When the draw has not used {@code BufferBuilder} yet, attaches spans directly to {@link DirectSpanDrawAccess}
+     * for zero-copy streaming straight into the mapped GPU staging buffer during {@code StagedVertexBuffer.upload()}.
      */
     public void appendSpans(long[] ptrs, int[] boxes, int start, int count, int totalBoxes) {
         if (totalBoxes <= 0 || count <= 0) return;
+        if ((emitted == 0 || directMode)
+                && totalBoxes <= InstanceLimits.MAX_BOXES - emitted
+                && draw instanceof DirectSpanDrawAccess direct) {
+            directMode = true;
+            direct.allotrope$appendDirectSpans(ptrs, boxes, start, count, totalBoxes, InstanceLimits.STRIDE);
+            emitted += totalBoxes;
+            if (CubeModel.STATS) {
+                CubeModel.models += count;
+                CubeModel.boxes += totalBoxes;
+            }
+            return;
+        }
         var builder = (BufferBuilderAccess) staging.getVertexBuilder(draw);
         if (!acceptsBoxes(type, totalBoxes) || !builder.allotrope$building() || builder.allotrope$elementsToFill() != 0
                 || builder.allotrope$format() != CubePipeline.FORMAT || builder.allotrope$vertexSize() != InstanceLimits.STRIDE

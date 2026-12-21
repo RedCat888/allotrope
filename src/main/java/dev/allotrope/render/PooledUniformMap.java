@@ -23,6 +23,9 @@ import java.util.function.Function;
 public final class PooledUniformMap extends HashMap<String, Object> {
     private static final int INLINE_CAP = 24;
 
+    public final Object[] slotVals = new Object[UniformSlots.MAX_SLOTS];
+    public long slotMask;
+
     private final String[] keys = new String[INLINE_CAP];
     private final Object[] vals = new Object[INLINE_CAP];
     private int count;
@@ -30,6 +33,35 @@ public final class PooledUniformMap extends HashMap<String, Object> {
 
     public PooledUniformMap() {
         super(0);
+    }
+
+    /** O(1) bitmask slot write used by {@code FrontendRenderPassFastMixin}. */
+    public void putSlot(int slot, Object value) {
+        long bit = 1L << slot;
+        if (value == null) {
+            this.slotMask &= ~bit;
+            this.slotVals[slot] = null;
+        } else {
+            this.slotMask |= bit;
+            this.slotVals[slot] = value;
+        }
+    }
+
+    public boolean hasExtraEntries() {
+        return this.overflowed || this.count > 0;
+    }
+
+    public void forEachExtra(BiConsumer<? super String, ? super Object> action) {
+        if (this.overflowed) {
+            super.forEach(action);
+            return;
+        }
+        String[] ks = this.keys;
+        Object[] vs = this.vals;
+        int n = this.count;
+        for (int i = 0; i < n; i++) {
+            action.accept(ks[i], vs[i]);
+        }
     }
 
     private int indexOf(Object key) {
@@ -64,6 +96,12 @@ public final class PooledUniformMap extends HashMap<String, Object> {
 
     @Override
     public Object get(Object key) {
+        if (key instanceof String s) {
+            int slot = UniformSlots.slotOf(s);
+            if (slot >= 0 && (this.slotMask & (1L << slot)) != 0L) {
+                return this.slotVals[slot];
+            }
+        }
         if (this.overflowed) {
             return super.get(key);
         }
@@ -73,6 +111,12 @@ public final class PooledUniformMap extends HashMap<String, Object> {
 
     @Override
     public Object getOrDefault(Object key, Object defaultValue) {
+        if (key instanceof String s) {
+            int slot = UniformSlots.slotOf(s);
+            if (slot >= 0 && (this.slotMask & (1L << slot)) != 0L) {
+                return this.slotVals[slot];
+            }
+        }
         if (this.overflowed) {
             return super.getOrDefault(key, defaultValue);
         }
@@ -82,6 +126,12 @@ public final class PooledUniformMap extends HashMap<String, Object> {
 
     @Override
     public boolean containsKey(Object key) {
+        if (key instanceof String s) {
+            int slot = UniformSlots.slotOf(s);
+            if (slot >= 0 && (this.slotMask & (1L << slot)) != 0L) {
+                return true;
+            }
+        }
         if (this.overflowed) {
             return super.containsKey(key);
         }
@@ -209,6 +259,16 @@ public final class PooledUniformMap extends HashMap<String, Object> {
 
     @Override
     public void clear() {
+        long m = this.slotMask;
+        if (m != 0L) {
+            Object[] sv = this.slotVals;
+            while (m != 0L) {
+                int s = Long.numberOfTrailingZeros(m);
+                m &= m - 1L;
+                sv[s] = null;
+            }
+            this.slotMask = 0L;
+        }
         if (this.overflowed) {
             super.clear();
             this.overflowed = false;

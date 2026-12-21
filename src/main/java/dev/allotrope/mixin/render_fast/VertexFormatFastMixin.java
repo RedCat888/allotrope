@@ -32,7 +32,7 @@ public abstract class VertexFormatFastMixin {
         VertexFormatElement[] vs = new VertexFormatElement[n];
         int i = 0;
         for (Map.Entry<String, VertexFormatElement> e : map.entrySet()) {
-            ks[i] = e.getKey();
+            ks[i] = e.getKey().intern();
             vs[i] = e.getValue();
             i++;
         }

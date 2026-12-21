@@ -1,6 +1,8 @@
 package dev.allotrope.render;
 
-/** Identity-first uniform index lookup exposed by {@code FrontendRenderPipelineFastMixin}. */
+/** O(1) 64-slot bitmask uniform metadata exposed by {@code FrontendRenderPipelineFastMixin}. */
 public interface FastUniformLookup {
     int allotrope$uniformIndex(String name);
+    byte[] allotrope$slotToIdx();
+    long allotrope$slotMask();
 }

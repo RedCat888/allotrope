@@ -60,4 +60,11 @@ public abstract class LevelExtractorParallelMixin {
             ci.cancel();
         }
     }
+
+    @Inject(method = "extractVisibleEntities", at = @At("RETURN"))
+    private void allotrope$launchDeferredAfterSerialExtract(
+            Camera camera, Frustum frustum, DeltaTracker deltaTracker, LevelRenderState levelRenderState, CallbackInfo ci
+    ) {
+        ParallelEntityPipeline.maybeLaunchDeferredAfterSerialExtract(levelRenderState);
+    }
 }

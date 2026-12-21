@@ -121,10 +121,16 @@ public final class ModelCache {
     public static void endFrame() {
         frame++;
         MODELS.swap();
-        PARTS_LEVEL.swap();
-        if ((frame & 63) == 0) {
-            evict(MODELS.cache);
-            evict(PARTS_LEVEL.cache);
+        if (PARTS) {
+            PARTS_LEVEL.swap();
+        }
+        if ((frame & 255) == 0) {
+            if (MODELS.cache.size() > 64) {
+                evict(MODELS.cache);
+            }
+            if (PARTS && PARTS_LEVEL.cache.size() > 64) {
+                evict(PARTS_LEVEL.cache);
+            }
         }
         if (STATS && (frame % 2400) == 0) {
             Allotrope.LOG.info("[model_cache] hits={} misses={} stores={} bypass={} | parts hits={} misses={} stores={} | entries={}+{} {} KB",

@@ -51,9 +51,9 @@ public abstract class ModelFeatureRendererMixin extends RenderTypeFeatureRendere
         CubeBatch previous = allotrope$batch;
         allotrope$batch = null;
         Object state = submit.state();
-        if (state == DeferredPrecomputedToken.INSTANCE) {
+        if (state instanceof DeferredPrecomputedToken dtok) {
             if (CubeModel.enabled && currentGroup.canReorder) {
-                ParallelEntityPipeline.joinAndFlushDeferred(currentGroup);
+                ParallelEntityPipeline.joinAndFlushDeferred(currentGroup, dtok.order);
             } else {
                 ParallelEntityPipeline.cancelDeferred();
             }

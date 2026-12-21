@@ -3,13 +3,16 @@ package dev.allotrope.mixin.render_fast;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.renderpearl.api.textures.GpuTexture;
 import com.mojang.renderpearl.api.textures.GpuTextureView;
+import com.mojang.renderpearl.backend.api.RenderPassBackend;
 import com.mojang.renderpearl.frontend.FrontendRenderPass;
 import com.mojang.renderpearl.frontend.FrontendRenderPipeline;
 import dev.allotrope.render.FastUniformLookup;
 import dev.allotrope.render.PooledUniformMap;
+import dev.allotrope.render.UniformSlots;
 import it.unimi.dsi.fastutil.objects.Object2IntMap;
 import java.util.HashMap;
 import java.util.List;
+import java.util.function.BiConsumer;
 import java.util.function.Function;
 import java.util.stream.Stream;
 import org.jspecify.annotations.Nullable;
@@ -27,7 +30,9 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
  * Eliminates Stream pipeline allocations and {@link HashMap} uniform overhead inside {@link FrontendRenderPass}:
  * <ul>
  *   <li>Replaces {@code attachmentTextureViews.stream().map(GpuTextureView::texture).toList()} with direct {@code List.of(...)}.</li>
- *   <li>Replaces the per-pass {@code HashMap<String, Object>} with a pooled identity-first {@link PooledUniformMap}.</li>
+ *   <li>Replaces the per-pass {@code HashMap<String, Object>} with a pooled 32-slot bitmask {@link PooledUniformMap}.</li>
+ *   <li>Dispatches {@code setUniform} and {@code setPipeline} uniform rebinding in O(1) via {@code passMask & pipelineMask}
+ *       with zero hashing, zero {@code String.equals}, and zero lambda/iterator overhead.</li>
  * </ul>
  */
 @Mixin(FrontendRenderPass.class)
@@ -38,7 +43,55 @@ public abstract class FrontendRenderPassFastMixin {
     @Shadow @Final private List<GpuTextureView> attachmentTextureViews;
     @Shadow @Final @Mutable private List<GpuTexture> attachmentTextures;
     @Shadow @Final protected HashMap<String, Object> uniforms;
+    @Shadow @Final private RenderPassBackend backend;
     @Shadow private FrontendRenderPipeline boundPipeline;
+
+    @Inject(method = "setUniform(Ljava/lang/String;Ljava/lang/Object;)V", at = @At("HEAD"), cancellable = true)
+    private void allotrope$fastSetUniform(String name, Object value, CallbackInfo ci) {
+        if (!(this.uniforms instanceof PooledUniformMap pm)) {
+            return;
+        }
+        int slot = UniformSlots.slotOf(name);
+        if (slot < 0) {
+            return;
+        }
+        pm.putSlot(slot, value);
+        FrontendRenderPipeline bp = this.boundPipeline;
+        if (bp != null) {
+            byte idx = ((FastUniformLookup) (Object) bp).allotrope$slotToIdx()[slot];
+            if (idx >= 0) {
+                this.backend.setUniform(idx, value);
+            }
+        }
+        ci.cancel();
+    }
+
+    @Redirect(
+            method = "setPipeline",
+            at = @At(value = "INVOKE", target = "Ljava/util/HashMap;forEach(Ljava/util/function/BiConsumer;)V")
+    )
+    private void allotrope$fastRebindUniforms(HashMap<String, Object> map, BiConsumer<String, Object> action) {
+        FrontendRenderPipeline bp = this.boundPipeline;
+        if (bp != null && map instanceof PooledUniformMap pm) {
+            FastUniformLookup fl = (FastUniformLookup) (Object) bp;
+            long m = pm.slotMask & fl.allotrope$slotMask();
+            if (m != 0L) {
+                byte[] pSlots = fl.allotrope$slotToIdx();
+                Object[] vals = pm.slotVals;
+                RenderPassBackend be = this.backend;
+                while (m != 0L) {
+                    int s = Long.numberOfTrailingZeros(m);
+                    m &= m - 1L;
+                    be.setUniform(pSlots[s], vals[s]);
+                }
+            }
+            if (pm.hasExtraEntries()) {
+                pm.forEachExtra(action);
+            }
+            return;
+        }
+        map.forEach(action);
+    }
 
     @Redirect(
             method = "setUniform(Ljava/lang/String;Ljava/lang/Object;)V",

@@ -2,10 +2,16 @@ package dev.allotrope.render.instances;
 
 import com.mojang.blaze3d.vertex.PoseStack;
 import dev.allotrope.Allotrope;
+import dev.allotrope.mixin.entity_extract.LivingEntityEquipmentAccessor;
 import dev.allotrope.mixin.model_cache.PoseAccess;
+import dev.allotrope.mixin.parallel_entities.LevelEntityGetterAdapterAccessor;
 import dev.allotrope.render.ModelCache;
+import dev.allotrope.util.EntityEquipmentAccess;
 import dev.allotrope.util.EntityLightHolder;
+import dev.allotrope.util.EntityLookupSnapshotAccess;
+import dev.allotrope.util.EntityTypeDeferredAccess;
 import dev.allotrope.util.LightEpoch;
+import it.unimi.dsi.fastutil.objects.Reference2IntOpenHashMap;
 import it.unimi.dsi.fastutil.objects.Reference2ReferenceOpenHashMap;
 import it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet;
 import java.lang.invoke.MethodHandle;
@@ -38,6 +44,7 @@ import net.minecraft.client.renderer.entity.EntityRenderers;
 import net.minecraft.client.renderer.entity.LivingEntityRenderer;
 import net.minecraft.client.renderer.entity.state.AvatarRenderState;
 import net.minecraft.client.renderer.entity.state.EntityRenderState;
+import net.minecraft.client.renderer.entity.state.HoldingEntityRenderState;
 import net.minecraft.client.renderer.entity.state.LivingEntityRenderState;
 import net.minecraft.client.renderer.feature.ModelFeatureRenderer;
 import net.minecraft.client.renderer.feature.RenderTypeFeatureRenderer;
@@ -62,6 +69,8 @@ import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.entity.Leashable;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.level.entity.LevelEntityGetter;
+import net.minecraft.world.level.entity.LevelEntityGetterAdapter;
 import net.minecraft.world.phys.Vec3;
 import net.minecraft.world.phys.shapes.VoxelShape;
 import org.joml.Matrix3f;
@@ -90,6 +99,7 @@ public final class ParallelEntityPipeline {
 
     private static final int MIN_EXTRACT_ENTITIES = 160;
     private static final int MIN_SUBMIT_ENTITIES = 160;
+    private static final int MIN_ASYNC_DEFERRED_ENTITIES = 10;
     private static final int CHUNK_SIZE = 8;
     private static final int STRIDE = InstanceLimits.STRIDE;
     private static final int NUM_WORKERS = Math.clamp(Runtime.getRuntime().availableProcessors() / 4, 2, 4);
@@ -126,11 +136,14 @@ public final class ParallelEntityPipeline {
     private static volatile long asyncSubmitFrame;
     private static volatile int asyncOpenGen;
     private static volatile int asyncUsedLanes;
+    private static volatile long joinedDeferredFrame = -1;
+    private static volatile int joinedDeferredLanes;
     private static volatile boolean poolStarted;
     private static volatile boolean replicasReady;
     private static volatile long frameCounter = 1;
 
     // Stage 1 shared read-only context
+    private static Object[] extractSource = new Entity[256];
     private static Entity[] entitySnapshot = new Entity[256];
     private static EntityRenderState[] extractedStates = new EntityRenderState[256];
     private static float[] extractedPartials = new float[256];
@@ -158,8 +171,10 @@ public final class ParallelEntityPipeline {
     private static volatile double submitCamX, submitCamY, submitCamZ;
     private static volatile boolean deferredMode;
     private static final ReferenceOpenHashSet<EntityType<?>> DEFERRED_SAFE_TYPES = new ReferenceOpenHashSet<>();
+    private static final Reference2IntOpenHashMap<EntityType<?>> DEFERRED_MAX_ORDER = new Reference2IntOpenHashMap<>();
     private static final java.util.Set<EntityType<?>> DEFERRED_BLACKLIST = java.util.concurrent.ConcurrentHashMap.newKeySet();
     private static volatile boolean hasDeferredBlacklist;
+    private static int auditedSlotCount;
     private static volatile Model<?> deferredMarkerModel;
     private static volatile RenderType deferredMarkerRenderType;
     private static byte[] submitStatus = new byte[256];
@@ -264,26 +279,41 @@ public final class ParallelEntityPipeline {
         drainAsyncIfRunning();
         replicasReady = false;
         DEFERRED_SAFE_TYPES.clear();
+        DEFERRED_MAX_ORDER.clear();
         DEFERRED_BLACKLIST.clear();
         hasDeferredBlacklist = false;
         deferredMarkerModel = null;
         try {
-            LANES[0].setRenderers(mainRenderers);
+            // Assign dense renderer slots & primitive deferredMaxOrder directly onto EntityType instances
+            int nextSlot = 0;
             for (Map.Entry<EntityType<?>, EntityRenderer<?, ?>> e : mainRenderers.entrySet()) {
+                EntityType<?> type = e.getKey();
                 EntityRenderer<?, ?> r = e.getValue();
+                boolean audited = r != null && isAuditedVanillaLivingRenderer(r);
+                int slot = audited ? nextSlot++ : -1;
+                byte maxOrd = -1;
                 if (r instanceof LivingEntityRenderer<?, ?, ?> ler && isDeferredSafeRenderer(r)) {
-                    DEFERRED_SAFE_TYPES.add(e.getKey());
+                    DEFERRED_SAFE_TYPES.add(type);
+                    int ord = maxLayerOrderForRenderer(r);
+                    DEFERRED_MAX_ORDER.put(type, ord);
+                    maxOrd = (byte) ord;
                     if (deferredMarkerModel == null) {
                         deferredMarkerModel = ler.getModel();
                     }
                 }
+                if (type instanceof EntityTypeDeferredAccess acc) {
+                    acc.allotrope$setRendererSlot(slot);
+                    acc.allotrope$setDeferredMaxOrder(maxOrd);
+                }
             }
+            auditedSlotCount = nextSlot;
+            LANES[0].setRenderers(mainRenderers, nextSlot);
             for (int l = 1; l < MAX_LANES; l++) {
                 Map<EntityType<?>, EntityRenderer<?, ?>> map = EntityRenderers.createEntityRenderers(ctx);
-                LANES[l].setRenderers(map);
+                LANES[l].setRenderers(map, nextSlot);
             }
             replicasReady = true;
-            Allotrope.LOG.info("[parallel_entities] Built {} worker renderer replicas", NUM_WORKERS);
+            Allotrope.LOG.info("[parallel_entities] Built {} worker renderer replicas ({} audited slots)", NUM_WORKERS, nextSlot);
         } catch (Throwable t) {
             replicasReady = false;
             Allotrope.LOG.warn("[parallel_entities] Failed to build renderer replicas; falling back to serial", t);
@@ -365,19 +395,38 @@ public final class ParallelEntityPipeline {
         }
         drainAsyncIfRunning();
 
-        // Snapshot entitiesForRendering into reusable array
+        // Zero-copy cached array snapshot from EntityLookup (invalidated only on entity add/remove)
+        Object[] src = null;
         int total = 0;
-        for (Entity e : level.entitiesForRendering()) {
-            if (total == entitySnapshot.length) {
-                growExtractArrays(entitySnapshot.length << 1);
+        boolean copiedLocal = false;
+        LevelEntityGetter<Entity> getter = level.getEntityStorage().getEntityGetter();
+        if (getter instanceof LevelEntityGetterAdapter<?> adapter
+                && ((LevelEntityGetterAdapterAccessor<?>) adapter).allotrope$visibleEntities() instanceof EntityLookupSnapshotAccess snapAcc) {
+            src = snapAcc.allotrope$snapshot();
+            total = snapAcc.allotrope$snapshotSize();
+            lastExtractTotal = total;
+            if (total < MIN_EXTRACT_ENTITIES) {
+                return false;
             }
-            entitySnapshot[total++] = e;
+            if (extractedStates.length < total) {
+                growExtractArrays(Math.max(total, extractedStates.length << 1));
+            }
+        } else {
+            for (Entity e : level.entitiesForRendering()) {
+                if (total == entitySnapshot.length) {
+                    growExtractArrays(entitySnapshot.length << 1);
+                }
+                entitySnapshot[total++] = e;
+            }
+            lastExtractTotal = total;
+            if (total < MIN_EXTRACT_ENTITIES) {
+                Arrays.fill(entitySnapshot, 0, total, null);
+                return false;
+            }
+            src = entitySnapshot;
+            copiedLocal = true;
         }
-        lastExtractTotal = total;
-        if (total < MIN_EXTRACT_ENTITIES) {
-            Arrays.fill(entitySnapshot, 0, total, null);
-            return false;
-        }
+        extractSource = src;
 
         Vec3 camPos = camera.position();
         double camX = camPos.x(), camY = camPos.y(), camZ = camPos.z();
@@ -438,8 +487,10 @@ public final class ParallelEntityPipeline {
         boolean camSleeping = camEnt instanceof LivingEntity le && le.isSleeping();
 
         for (int i = 0; i < total; i++) {
-            Entity e = entitySnapshot[i];
-            entitySnapshot[i] = null;
+            Entity e = (Entity) src[i];
+            if (copiedLocal) {
+                entitySnapshot[i] = null;
+            }
             byte st = extractStatus[i];
             if (st == EX_DONE) {
                 EntityRenderState rs = extractedStates[i];
@@ -481,20 +532,51 @@ public final class ParallelEntityPipeline {
         // while the render thread proceeds to extract block entities, weather, sky, particles, HUD, and submitBE!
         int outSize = out.size();
         CameraRenderState camState = levelRenderState.cameraRenderState;
-        if (CubeModel.enabled && outSize >= MIN_SUBMIT_ENTITIES && camState != null && camState.pos != null) {
-            launchAsyncSubmit(out, outSize, camState);
+        if (CubeModel.enabled && outSize >= MIN_ASYNC_DEFERRED_ENTITIES && camState != null && camState.pos != null) {
+            launchAsyncSubmit(out, outSize, camState, outSize);
         }
         return true;
     }
 
-    private static void launchAsyncSubmit(List<EntityRenderState> states, int total, CameraRenderState camState) {
+    /**
+     * Called at {@code LevelExtractor.extractVisibleEntities} RETURN when Stage 1 ran serially (e.g. {@code normal}
+     * or {@code homestead} with fewer than 160 total entities). Launches async Stage 2 on 1-2 workers whenever at
+     * least {@link #MIN_ASYNC_DEFERRED_ENTITIES} deferred-eligible living mobs are visible, offloading entity
+     * submission and cuboid emission completely off the render thread with zero Stage 1 sync overhead.
+     */
+    public static void maybeLaunchDeferredAfterSerialExtract(LevelRenderState levelRenderState) {
+        if (!enabled || !replicasReady || !CubeModel.enabled || asyncSubmitActive || deferredMarkerModel == null) {
+            return;
+        }
+        List<EntityRenderState> states = levelRenderState.entityRenderStates;
+        int total = states.size();
+        if (total < MIN_ASYNC_DEFERRED_ENTITIES) {
+            return;
+        }
+        CameraRenderState camState = levelRenderState.cameraRenderState;
+        if (camState == null || camState.pos == null) {
+            return;
+        }
+        int eligible = 0;
+        for (int i = 0; i < total; i++) {
+            if (isDeferredEligibleState(states.get(i))) {
+                eligible++;
+            }
+        }
+        if (eligible >= MIN_ASYNC_DEFERRED_ENTITIES) {
+            launchAsyncSubmit(states, total, camState, eligible);
+        }
+    }
+
+    private static void launchAsyncSubmit(
+            List<EntityRenderState> states, int total, CameraRenderState camState, int eligibleHint
+    ) {
         if (deferredMarkerModel == null) return;
         ensureSubmitCapacity(total);
         ensurePool();
         int chunkSize = CHUNK_SIZE;
         int numChunks = (total + chunkSize - 1) / chunkSize;
-        int wake = Math.min(Math.min(numChunks, (total - 48) / 40), NUM_WORKERS);
-        if (wake <= 0) return;
+        int wake = Math.clamp(Math.min(numChunks, Math.max(1, (eligibleHint + 39) / 48)), 1, NUM_WORKERS);
 
         // Assign all chunks as home slices to worker lanes 1..wake; render thread joins ONLY at ModelFeatureRenderer.buildGroup!
         int openGen = GENERATION.get() + 1;
@@ -532,9 +614,10 @@ public final class ParallelEntityPipeline {
     }
 
     /**
-     * Stage 2: when async deferred Stage 2 is already in flight on worker lanes {@code 1..wake}, submits only a single
-     * {@link DeferredPrecomputedToken} marker + serial/non-deferred entities + shadows WITHOUT blocking, letting
-     * workers overlap with block entities, items, shadows, and phase draining until {@link #joinAndFlushDeferred}.
+     * Stage 2: when async deferred Stage 2 is already in flight on worker lanes {@code 1..wake}, submits only
+     * {@link DeferredPrecomputedToken} markers (for active orders {@code 0..maxOrder}) + serial/non-deferred entities
+     * + shadows WITHOUT blocking, letting workers overlap with block entities, items, shadows, and phase draining
+     * until {@link #joinAndFlushDeferred}.
      */
     @SuppressWarnings("unchecked")
     public static boolean submitEntities(
@@ -549,7 +632,7 @@ public final class ParallelEntityPipeline {
         }
         List<EntityRenderState> states = levelRenderState.entityRenderStates;
         int total = states.size();
-        if (total < MIN_SUBMIT_ENTITIES) {
+        if (total < MIN_ASYNC_DEFERRED_ENTITIES) {
             drainAsyncIfRunning();
             return false;
         }
@@ -567,19 +650,13 @@ public final class ParallelEntityPipeline {
                 && deferredMarkerModel != null) {
             // DEFERRED FAST PATH: DO NOT JOIN YET! Let workers keep running while we submit serial entities + shadows,
             // drainPhases, ItemFeatureRenderer, and ShadowFeatureRenderer!
-            RenderType markerRt = deferredMarkerRenderType;
-            if (markerRt == null) {
-                markerRt = deferredMarkerRenderType = RenderTypes.entityCutout(TextureAtlas.LOCATION_BLOCKS);
-            }
-            collector.order(0).submitModel(
-                    (Model<Object>) deferredMarkerModel,
-                    DeferredPrecomputedToken.INSTANCE,
-                    IDENTITY_POSE, markerRt, 0, 0, -1, null, 0);
-
             int serialLiving = 0;
+            int maxOrder = 0;
             for (int i = 0; i < total; i++) {
                 EntityRenderState s = states.get(i);
-                if (isDeferredEligibleState(s)) {
+                int ord = deferredMaxOrderForState(s);
+                if (ord >= 0) {
+                    if (ord > maxOrder) maxOrder = ord;
                     if (!s.shadowPieces.isEmpty()) {
                         poseStack.pushPose();
                         poseStack.translate(s.x - camX, s.y - camY, s.z - camZ);
@@ -593,9 +670,24 @@ public final class ParallelEntityPipeline {
                     dispatcher.submit(s, camState, s.x - camX, s.y - camY, s.z - camZ, poseStack, collector);
                 }
             }
+            RenderType markerRt = deferredMarkerRenderType;
+            if (markerRt == null) {
+                markerRt = deferredMarkerRenderType = RenderTypes.entityCutout(TextureAtlas.LOCATION_BLOCKS);
+            }
+            for (int ord = 0; ord <= maxOrder; ord++) {
+                collector.order(ord).submitModel(
+                        (Model<Object>) deferredMarkerModel,
+                        DeferredPrecomputedToken.forOrder(ord),
+                        IDENTITY_POSE, markerRt, 0, 0, -1, null, 0);
+            }
             lastSerialLivingSubmits = serialLiving;
             lastSubmitFrame = frameCounter;
             return true;
+        }
+
+        if (total < MIN_SUBMIT_ENTITIES) {
+            drainAsyncIfRunning();
+            return false;
         }
 
         // Synchronous fallback path (e.g. camera moved between extract and submit)
@@ -654,18 +746,20 @@ public final class ParallelEntityPipeline {
         GENERATION.set(openGen + 1);
         currentTask = TASK_NONE;
 
-        for (int l = 0; l <= usedLanes; l++) {
-            Lane lane = LANES[l];
-            int bc = lane.rtBucketCount;
-            LaneBucket[] bks = lane.rtBuckets;
-            for (int b = 0; b < bc; b++) {
-                LaneBucket bk = bks[b];
-                if (bk.boxes > 0) {
-                    appendToOpenBatch(bk.rt, bk.pipeline, bk.model, bk.bufPtr, bk.boxes);
+        for (int ord = 0; ord < DeferredPrecomputedToken.MAX_ORDERS; ord++) {
+            for (int l = 0; l <= usedLanes; l++) {
+                Lane lane = LANES[l];
+                int bc = lane.rtBucketCount;
+                LaneBucket[] bks = lane.rtBuckets;
+                for (int b = 0; b < bc; b++) {
+                    LaneBucket bk = bks[b];
+                    if (bk.boxes > 0 && bk.order == ord) {
+                        appendToOpenBatch(bk.rt, bk.pipeline, bk.model, bk.bufPtr, bk.boxes);
+                    }
                 }
             }
+            flushOpenBatches(collector, ord);
         }
-        flushOpenBatches(collector);
 
         int serialLiving = 0;
         for (int i = 0; i < total; i++) {
@@ -691,25 +785,33 @@ public final class ParallelEntityPipeline {
     }
 
     /**
-     * Called from {@code ModelFeatureRendererMixin} when {@link DeferredPrecomputedToken#INSTANCE} is prepared:
-     * joins any remaining async Stage 2 chunks (usually already 100% done!) and streams all contiguous per-lane
-     * {@link LaneBucket} buffers directly into {@link CubeBatch}es with zero intermediate token/submit overhead.
+     * Called from {@code ModelFeatureRendererMixin} when {@link DeferredPrecomputedToken} for {@code order} is prepared:
+     * joins any remaining async Stage 2 chunks once on the first order group (usually already 100% done!) and streams
+     * all contiguous per-lane {@link LaneBucket} buffers for {@code order} directly into {@link CubeBatch}es.
      */
-    public static void joinAndFlushDeferred(RenderTypeFeatureRenderer.Group group) {
-        if (!asyncSubmitActive) return;
-        int usedLanes = asyncUsedLanes;
-        int nChunks = currentChunkCount;
-        if (COMPLETED_CHUNKS.get() < nChunks) {
-            LANES[0].runSubmit(frameCounter, asyncOpenGen);
-            while (COMPLETED_CHUNKS.get() < nChunks) {
-                Thread.onSpinWait();
+    public static void joinAndFlushDeferred(RenderTypeFeatureRenderer.Group group, int order) {
+        int usedLanes;
+        if (asyncSubmitActive) {
+            usedLanes = asyncUsedLanes;
+            int nChunks = currentChunkCount;
+            if (COMPLETED_CHUNKS.get() < nChunks) {
+                LANES[0].runSubmit(frameCounter, asyncOpenGen);
+                while (COMPLETED_CHUNKS.get() < nChunks) {
+                    Thread.onSpinWait();
+                }
             }
+            GENERATION.set(asyncOpenGen + 1);
+            currentTask = TASK_NONE;
+            asyncSubmitActive = false;
+            joinedDeferredFrame = frameCounter;
+            joinedDeferredLanes = usedLanes;
+        } else if (joinedDeferredFrame == frameCounter) {
+            usedLanes = joinedDeferredLanes;
+        } else {
+            return;
         }
-        GENERATION.set(asyncOpenGen + 1);
-        currentTask = TASK_NONE;
-        asyncSubmitActive = false;
 
-        // Group lane buckets by RenderType (at most ~6-10 RenderTypes, ~25-30 contiguous spans total)
+        // Group lane buckets for this order by RenderType (at most ~4-8 RenderTypes)
         for (int i = 0; i < batchUsed; i++) {
             batchPool[i].clear();
         }
@@ -722,7 +824,7 @@ public final class ParallelEntityPipeline {
             LaneBucket[] bks = lane.rtBuckets;
             for (int b = 0; b < bc; b++) {
                 LaneBucket bk = bks[b];
-                if (bk.boxes > 0) {
+                if (bk.boxes > 0 && bk.order == order) {
                     appendToOpenBatch(bk.rt, bk.pipeline, bk.model, bk.bufPtr, bk.boxes);
                 }
             }
@@ -764,15 +866,45 @@ public final class ParallelEntityPipeline {
         openBatchCount = 0;
     }
 
+    private static int maxLayerOrderForRenderer(EntityRenderer<?, ?> r) {
+        return switch (r.getClass().getSimpleName()) {
+            case "VillagerRenderer" -> 3;
+            case "SheepRenderer", "PigRenderer", "HorseRenderer", "DonkeyRenderer", "CamelRenderer",
+                 "LlamaRenderer", "WolfRenderer", "CatRenderer", "CreeperRenderer" -> 1;
+            default -> 0;
+        };
+    }
+
+    private static int deferredMaxOrderForState(EntityRenderState s) {
+        if (!(s instanceof LivingEntityRenderState)
+                || s instanceof AvatarRenderState
+                || s.displayFireAnimation
+                || s.nameTag != null
+                || s.leashStates != null
+                || s.outlineColor != 0
+                || (s instanceof HoldingEntityRenderState h && !h.heldItem.isEmpty())) {
+            return -1;
+        }
+        EntityType<?> type = s.entityType;
+        if (type instanceof EntityTypeDeferredAccess acc) {
+            return acc.allotrope$deferredMaxOrder();
+        }
+        if (!DEFERRED_SAFE_TYPES.contains(type) || (hasDeferredBlacklist && DEFERRED_BLACKLIST.contains(type))) {
+            return -1;
+        }
+        return DEFERRED_MAX_ORDER.getOrDefault(type, 0);
+    }
+
     private static boolean isDeferredEligibleState(EntityRenderState s) {
-        return s instanceof LivingEntityRenderState
-                && !(s instanceof AvatarRenderState)
-                && !s.displayFireAnimation
-                && s.nameTag == null
-                && s.leashStates == null
-                && s.outlineColor == 0
-                && DEFERRED_SAFE_TYPES.contains(s.entityType)
-                && (!hasDeferredBlacklist || !DEFERRED_BLACKLIST.contains(s.entityType));
+        return deferredMaxOrderForState(s) >= 0;
+    }
+
+    private static void blacklistDeferredType(EntityType<?> type) {
+        if (type instanceof EntityTypeDeferredAccess acc) {
+            acc.allotrope$setDeferredMaxOrder((byte) -1);
+        }
+        DEFERRED_BLACKLIST.add(type);
+        hasDeferredBlacklist = true;
     }
 
     private static boolean isDeferredSafeRenderer(EntityRenderer<?, ?> r) {
@@ -813,16 +945,16 @@ public final class ParallelEntityPipeline {
     }
 
     @SuppressWarnings("unchecked")
-    private static void flushOpenBatches(SubmitNodeCollector collector) {
+    private static void flushOpenBatches(SubmitNodeCollector collector, int order) {
         int n = openBatchCount;
         if (n == 0) return;
-        OrderedSubmitNodeCollector order0 = collector.order(0);
+        OrderedSubmitNodeCollector col = collector.order(order);
         for (int i = 0; i < n; i++) {
             PrecomputedBatchToken b = openBatches[i];
             Model<Object> rawM = (Model<Object>) openBatchModels[i];
             openBatches[i] = null;
             openBatchModels[i] = null;
-            order0.submitModel(rawM, b, IDENTITY_POSE, b.renderType, 0, 0, -1, null, 0);
+            col.submitModel(rawM, b, IDENTITY_POSE, b.renderType, 0, 0, -1, null, 0);
         }
         openBatchCount = 0;
     }
@@ -920,6 +1052,10 @@ public final class ParallelEntityPipeline {
     }
 
     private static boolean hasNoEquipment(LivingEntity le) {
+        if (le instanceof LivingEntityEquipmentAccessor acc
+                && acc.allotrope$equipment() instanceof EntityEquipmentAccess eq) {
+            return eq.allotrope$hasNoHandOrArmor();
+        }
         return le.getItemBySlot(EquipmentSlot.MAINHAND).isEmpty()
                 && le.getItemBySlot(EquipmentSlot.OFFHAND).isEmpty()
                 && le.getItemBySlot(EquipmentSlot.HEAD).isEmpty()
@@ -952,8 +1088,9 @@ public final class ParallelEntityPipeline {
         EntityRenderState extractOnly(Entity e, float partialTick);
     }
 
-    /** Contiguous per-RenderType native instance buffer owned by one {@link Lane}. */
+    /** Contiguous per-(order, RenderType) native instance buffer owned by one {@link Lane}. */
     private static final class LaneBucket {
+        int order;
         RenderType rt;
         CubePipeline pipeline;
         Model<?> model;
@@ -962,7 +1099,8 @@ public final class ParallelEntityPipeline {
         int bufPos;
         int boxes;
 
-        void reset(RenderType rt, CubePipeline pipeline, Model<?> model) {
+        void reset(int order, RenderType rt, CubePipeline pipeline, Model<?> model) {
+            this.order = order;
             this.rt = rt;
             this.pipeline = pipeline;
             this.model = model;
@@ -995,7 +1133,9 @@ public final class ParallelEntityPipeline {
 
     private static final class Lane {
         final int id;
-        // Pre-filtered map containing ONLY audited vanilla LivingEntityRenderers (eliminates String.startsWith per entity!)
+        // Dense array indexed by EntityTypeDeferredAccess.allotrope$rendererSlot() (O(1) array load, 0 hashing!)
+        EntityRenderer<?, ?>[] auditedBySlot = new EntityRenderer<?, ?>[0];
+        // Fallback map when EntityTypeDeferredMixin is not present
         Reference2ReferenceOpenHashMap<EntityType<?>, EntityRenderer<?, ?>> auditedRenderers;
         final PoseStack poseStack = new PoseStack();
         final Matrix4f[] m4 = new Matrix4f[CubeModel.MAX_DEPTH];
@@ -1020,20 +1160,38 @@ public final class ParallelEntityPipeline {
             }
         }
 
-        void setRenderers(Map<EntityType<?>, EntityRenderer<?, ?>> map) {
+        void setRenderers(Map<EntityType<?>, EntityRenderer<?, ?>> map, int slotCount) {
             for (LaneCache lc : modelCaches.values()) {
                 lc.clear();
             }
             modelCaches.clear();
+            EntityRenderer<?, ?>[] bySlot = new EntityRenderer<?, ?>[slotCount];
             Reference2ReferenceOpenHashMap<EntityType<?>, EntityRenderer<?, ?>> fast =
                     new Reference2ReferenceOpenHashMap<>(map.size() * 2, 0.5f);
             for (Map.Entry<EntityType<?>, EntityRenderer<?, ?>> e : map.entrySet()) {
+                EntityType<?> type = e.getKey();
                 EntityRenderer<?, ?> r = e.getValue();
                 if (r != null && isAuditedVanillaLivingRenderer(r)) {
-                    fast.put(e.getKey(), r);
+                    fast.put(type, r);
+                    if (type instanceof EntityTypeDeferredAccess acc) {
+                        int slot = acc.allotrope$rendererSlot();
+                        if (slot >= 0 && slot < slotCount) {
+                            bySlot[slot] = r;
+                        }
+                    }
                 }
             }
+            this.auditedBySlot = bySlot;
             this.auditedRenderers = fast;
+        }
+
+        EntityRenderer<?, ?> auditedRendererFor(EntityType<?> type) {
+            if (type instanceof EntityTypeDeferredAccess acc) {
+                int slot = acc.allotrope$rendererSlot();
+                EntityRenderer<?, ?>[] arr = this.auditedBySlot;
+                return (slot >= 0 && slot < arr.length) ? arr[slot] : null;
+            }
+            return this.auditedRenderers.get(type);
         }
 
         void resetSubmit() {
@@ -1043,12 +1201,13 @@ public final class ParallelEntityPipeline {
             rtBucketCount = 0;
         }
 
-        LaneBucket bucketFor(RenderType rt, CubePipeline pipeline, Model<?> model) {
+        LaneBucket bucketFor(int order, RenderType rt, CubePipeline pipeline, Model<?> model) {
             int n = rtBucketCount;
             LaneBucket[] bks = rtBuckets;
             for (int i = 0; i < n; i++) {
-                if (bks[i].rt == rt) {
-                    return bks[i];
+                LaneBucket b = bks[i];
+                if (b.order == order && b.rt == rt) {
+                    return b;
                 }
             }
             if (n == bks.length) {
@@ -1059,7 +1218,7 @@ public final class ParallelEntityPipeline {
                 }
             }
             LaneBucket b = bks[n];
-            b.reset(rt, pipeline, model);
+            b.reset(order, rt, pipeline, model);
             rtBucketCount = n + 1;
             return b;
         }
@@ -1081,7 +1240,7 @@ public final class ParallelEntityPipeline {
             long fadeIn = extractFadeInMillis;
             long gameTime = extractGameTime;
             int lightEpoch = extractLightEpoch;
-            Reference2ReferenceOpenHashMap<EntityType<?>, EntityRenderer<?, ?>> rMap = this.auditedRenderers;
+            Object[] src = extractSource;
 
             while (GENERATION.get() == expectedGen) {
                 int chunk = claimChunk(this.id, expectedGen, firstLane, activeLanes);
@@ -1090,17 +1249,17 @@ public final class ParallelEntityPipeline {
                 int end = Math.min(start + cSize, total);
                 try {
                     for (int i = start; i < end; i++) {
-                        Entity e = entitySnapshot[i];
+                        Entity e = (Entity) src[i];
                         if (e == null || !(e instanceof LivingEntity le) || e instanceof Player
                                 || e == camEnt || e.tickCount == 0
                                 || e.hasCustomName() || e.isCustomNameVisible()
                                 || e.isPassenger() || !e.getPassengers().isEmpty()
-                                || (e instanceof Leashable leash && leash.getLeashHolder() != null)
+                                || (e instanceof Leashable leash && leash.getLeashData() != null && leash.getLeashHolder() != null)
                                 || !hasNoEquipment(le)) {
                             extractStatus[i] = EX_SERIAL;
                             continue;
                         }
-                        EntityRenderer<Entity, ?> r = (EntityRenderer<Entity, ?>) rMap.get(e.getType());
+                        EntityRenderer<Entity, ?> r = (EntityRenderer<Entity, ?>) auditedRendererFor(e.getType());
                         if (r == null) {
                             extractStatus[i] = EX_SERIAL;
                             continue;
@@ -1182,7 +1341,6 @@ public final class ParallelEntityPipeline {
             CameraRenderState camState = submitCameraState;
             double camX = submitCamX, camY = submitCamY, camZ = submitCamZ;
             boolean deferred = deferredMode;
-            Reference2ReferenceOpenHashMap<EntityType<?>, EntityRenderer<?, ?>> rMap = this.auditedRenderers;
             for (int i = start; i < end; i++) {
                 EntityRenderState s = states[i];
                 if (s == null) {
@@ -1204,7 +1362,7 @@ public final class ParallelEntityPipeline {
                     continue;
                 }
                 EntityRenderer<?, EntityRenderState> r =
-                        (EntityRenderer<?, EntityRenderState>) rMap.get(s.entityType);
+                        (EntityRenderer<?, EntityRenderState>) auditedRendererFor(s.entityType);
                 if (r == null) {
                     submitStatus[i] = SUB_SERIAL;
                     continue;
@@ -1222,8 +1380,7 @@ public final class ParallelEntityPipeline {
                     if (recorder.failed) {
                         recorder.rollback();
                         if (deferred) {
-                            DEFERRED_BLACKLIST.add(s.entityType);
-                            hasDeferredBlacklist = true;
+                            blacklistDeferredType(s.entityType);
                         }
                         submitStatus[i] = SUB_SERIAL;
                     } else {
@@ -1235,8 +1392,7 @@ public final class ParallelEntityPipeline {
                     }
                     recorder.rollback();
                     if (deferred) {
-                        DEFERRED_BLACKLIST.add(s.entityType);
-                        hasDeferredBlacklist = true;
+                        blacklistDeferredType(s.entityType);
                     }
                     submitStatus[i] = SUB_SERIAL;
                     Allotrope.LOG.debug("[parallel_entities] submit fallback on {}", s.entityType, t);
@@ -1251,10 +1407,10 @@ public final class ParallelEntityPipeline {
         int currentOrder;
         long currentFrame;
         boolean failed;
-        // O(1) per-entity rollback state (at most 4 distinct RenderTypes per entity)
-        final LaneBucket[] touched = new LaneBucket[4];
-        final int[] savedPos = new int[4];
-        final int[] savedBoxes = new int[4];
+        // O(1) per-entity rollback state (up to 8 distinct (order, RenderType) layers per entity)
+        final LaneBucket[] touched = new LaneBucket[8];
+        final int[] savedPos = new int[8];
+        final int[] savedBoxes = new int[8];
         int touchedCount;
 
         WorkerRecorder(Lane lane) {
@@ -1305,7 +1461,9 @@ public final class ParallelEntityPipeline {
                 int lightCoords, int overlayCoords, int tintedColor, UvMapping uvMapping, int outlineColor
         ) {
             if (failed) return;
-            if (currentOrder != 0 || uvMapping != null || outlineColor != 0 || !(state instanceof LivingEntityRenderState)
+            int ord = currentOrder;
+            if (ord < 0 || ord >= DeferredPrecomputedToken.MAX_ORDERS
+                    || uvMapping != null || outlineColor != 0 || !(state instanceof LivingEntityRenderState)
                     || renderType.isOutline() || renderType.sortOnUpload() || renderType.hasBlending()) {
                 failed = true;
                 return;
@@ -1320,7 +1478,7 @@ public final class ParallelEntityPipeline {
                 failed = true;
                 return;
             }
-            LaneBucket bucket = lane.bucketFor(renderType, pipeline, model);
+            LaneBucket bucket = lane.bucketFor(ord, renderType, pipeline, model);
             if (!recordTouched(bucket)) {
                 failed = true;
                 return;

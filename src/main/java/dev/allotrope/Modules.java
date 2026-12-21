@@ -41,7 +41,11 @@ public final class Modules {
     /** Per-mixin compatibility gate. Returning false skips the mixin. */
     static boolean compatible(String module, String mixinClassName) {
         if (mixinClassName.endsWith(".SodiumWorldRendererStaticBeMixin")
-                || mixinClassName.endsWith(".SodiumSpriteTickMixin")) {
+                || mixinClassName.endsWith(".SodiumSpriteTickMixin")
+                || mixinClassName.endsWith(".SodiumEntityVisibleMixin")
+                || mixinClassName.endsWith(".SodiumVisibleChunkCollectorMixin")
+                || mixinClassName.endsWith(".SodiumRenderRegionFastMixin")
+                || mixinClassName.endsWith(".SodiumSectionCacheCleanupMixin")) {
             return SODIUM;
         }
         if (mixinClassName.endsWith(".LevelExtractorStaticBeMixin")) {
